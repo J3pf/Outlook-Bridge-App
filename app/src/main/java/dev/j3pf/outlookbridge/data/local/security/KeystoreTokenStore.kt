@@ -49,7 +49,7 @@ class KeystoreTokenStore(
         }
     }
 
-    override suspend fun saveToken(token: String) = mutex.withLock {
+    override suspend fun saveToken(token: String): Unit = mutex.withLock {
         withContext(Dispatchers.IO) {
             val plaintext = token.toByteArray(Charsets.UTF_8)
             val tmpFile = File(tokenFile.parentFile, "$TOKEN_FILE_NAME.tmp")
@@ -70,6 +70,7 @@ class KeystoreTokenStore(
                 plaintext.fill(0)
                 if (tmpFile.exists()) tmpFile.delete()
             }
+            Unit
         }
     }
 
