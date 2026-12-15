@@ -347,14 +347,26 @@ class SyncCoordinatorTest {
         monitor.register()
         coordinator.startRealtimeSync()
         wsClient.emit(WsClientEvent.Connected)
-        advanceUntilIdle()
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            withTimeout(2_000) {
+                while (localEventStore.getLastSeq() < 1L) {
+                    delay(10)
+                }
+            }
+        }
         assertEquals(1L, localEventStore.getLastSeq())
 
         apiClient.pagesBySinceSeq[1L] = RelayCallResult.Success(
             EventsPage(listOf(mailEvent(seq = 2, eventId = "net-2", dedupeKey = "entry:net-2")), false, 2L),
         )
         coordinator.onNetworkAvailable()
-        advanceUntilIdle()
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            withTimeout(2_000) {
+                while (localEventStore.getLastSeq() < 2L) {
+                    delay(10)
+                }
+            }
+        }
         monitor.unregister()
         coordinator.stopRealtimeSync()
 
