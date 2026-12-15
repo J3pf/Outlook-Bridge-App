@@ -40,9 +40,12 @@ object RelayUrlValidator {
         }
 
         val scheme = uri.scheme?.lowercase()
-            ?: return UrlValidationResult.Invalid("Relay URL must include https://.")
+            ?: return UrlValidationResult.Invalid("Relay URL must include a scheme (https://, or http:// for loopback).")
         val host = uri.host?.lowercase()
             ?: return UrlValidationResult.Invalid("Relay URL must include a host.")
+        if (uri.port != -1 && uri.port !in 1..65535) {
+            return UrlValidationResult.Invalid("Relay URL port must be between 1 and 65535.")
+        }
 
         val wsScheme = when (scheme) {
             "https" -> "wss"
@@ -74,9 +77,9 @@ data class HistoryGapEvaluation(
 
 object CursorPaginationRules {
     fun nextSinceSeq(currentSinceSeq: Long, page: EventsPage): Long {
-        val lastEventSeq = page.events.maxOfOrNull { it.seq }
-        return if (lastEventSeq != null && lastEventSeq > currentSinceSeq) {
-            lastEventSeq
+        val lastReturnedSeq = page.events.lastOrNull()?.seq
+        return if (lastReturnedSeq != null && lastReturnedSeq > currentSinceSeq) {
+            lastReturnedSeq
         } else {
             currentSinceSeq
         }
@@ -120,8 +123,8 @@ object BackoffPolicy {
         val capped = min(rawDelay, MAX_DELAY_MS)
         val clampedRatio = jitterRatio.coerceIn(0.0, 0.5)
         val clampedRandom = randomUnit.coerceIn(0.0, 1.0)
-        val jitterFactor = 1.0 - clampedRatio + (clampedRandom * clampedRatio)
-        return (capped * jitterFactor).roundToLong().coerceIn(BASE_DELAY_MS, MAX_DELAY_MS)
+        val jitterFactor = 1.0 - clampedRatio + (clampedRandom * 2.0 * clampedRatio)
+        return (capped * jitterFactor).roundToLong().coerceIn(500L, MAX_DELAY_MS)
     }
 }
 
@@ -135,11 +138,7 @@ object DeterministicNotificationId {
             ((digest[1].toInt() and 0xFF) shl 16) or
             ((digest[2].toInt() and 0xFF) shl 8) or
             (digest[3].toInt() and 0xFF)
-        val candidate = (raw % 1_000_000_000) + 10_000
-        return if (candidate == SERVICE_NOTIFICATION_ID || candidate == CALENDAR_SYNC_NOTIFICATION_ID) {
-            candidate + 100
-        } else {
-            candidate
-        }
+        // Always >= 10_000, keeping notification IDs strictly disjoint from reserved service/summary IDs (1001..1002).
+        return (raw % 1_000_000_000) + 10_000
     }
 }

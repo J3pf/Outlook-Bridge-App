@@ -33,6 +33,9 @@ class DomainRulesTest {
 
         val localhostHttp = RelayUrlValidator.normalizeAndValidate("http://localhost:10010")
         assertTrue(localhostHttp is UrlValidationResult.Valid)
+
+        val badPort = RelayUrlValidator.normalizeAndValidate("https://relay.example.com:70000")
+        assertTrue(badPort is UrlValidationResult.Invalid)
     }
 
     @Test
@@ -45,6 +48,8 @@ class DomainRulesTest {
 
         assertEquals(12L, CursorPaginationRules.nextSinceSeq(currentSinceSeq = 10L, page = page))
         assertEquals(10L, CursorPaginationRules.nextSinceSeq(currentSinceSeq = 10L, page = EventsPage(emptyList(), false, 99)))
+        val outOfOrder = EventsPage(events = listOf(sampleEvent(15), sampleEvent(12)), hasMore = true, lastSeq = 99)
+        assertEquals(12L, CursorPaginationRules.nextSinceSeq(currentSinceSeq = 10L, page = outOfOrder))
     }
 
     @Test
@@ -59,11 +64,13 @@ class DomainRulesTest {
 
     @Test
     fun `backoff policy grows exponentially and caps at 60 seconds`() {
-        val d0 = BackoffPolicy.nextDelayMillis(attempt = 0, jitterRatio = 0.0)
+        val d0Low = BackoffPolicy.nextDelayMillis(attempt = 0, jitterRatio = 0.2, randomUnit = 0.0)
+        val d0High = BackoffPolicy.nextDelayMillis(attempt = 0, jitterRatio = 0.2, randomUnit = 1.0)
         val d3 = BackoffPolicy.nextDelayMillis(attempt = 3, jitterRatio = 0.0)
         val d20 = BackoffPolicy.nextDelayMillis(attempt = 20, jitterRatio = 0.2, randomUnit = 1.0)
 
-        assertEquals(1_000L, d0)
+        assertEquals(800L, d0Low)
+        assertEquals(1_200L, d0High)
         assertEquals(8_000L, d3)
         assertTrue(d20 <= 60_000L)
         assertTrue(d20 >= 48_000L)

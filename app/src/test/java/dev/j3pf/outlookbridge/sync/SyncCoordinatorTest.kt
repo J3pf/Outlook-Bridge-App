@@ -1,0 +1,441 @@
+package dev.j3pf.outlookbridge.sync
+
+import android.content.Context
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import dev.j3pf.outlookbridge.calendar.CalendarMappingStore
+import dev.j3pf.outlookbridge.data.local.RoomLocalEventStore
+import dev.j3pf.outlookbridge.data.local.db.OutlookBridgeDatabase
+import dev.j3pf.outlookbridge.data.local.db.RoomCalendarMappingRepository
+import dev.j3pf.outlookbridge.domain.model.AckReceipt
+import dev.j3pf.outlookbridge.domain.model.AppSettings
+import dev.j3pf.outlookbridge.domain.ports.CalendarApplyOutcome
+import dev.j3pf.outlookbridge.domain.ports.CalendarDeleteOutcome
+import dev.j3pf.outlookbridge.domain.ports.CalendarListResult
+import dev.j3pf.outlookbridge.domain.ports.CalendarReconcileOutcome
+import dev.j3pf.outlookbridge.domain.ports.CalendarTargetResult
+import dev.j3pf.outlookbridge.domain.model.CalendarSnapshot
+import dev.j3pf.outlookbridge.domain.model.CalendarSnapshotItem
+import dev.j3pf.outlookbridge.domain.model.CalendarTarget
+import dev.j3pf.outlookbridge.domain.model.ConnectionState
+import dev.j3pf.outlookbridge.domain.model.EventsPage
+import dev.j3pf.outlookbridge.domain.model.HealthStatus
+import dev.j3pf.outlookbridge.domain.model.NotificationOutboxEntry
+import dev.j3pf.outlookbridge.domain.model.RelayEvent
+import dev.j3pf.outlookbridge.domain.model.RelayEventPayload
+import dev.j3pf.outlookbridge.domain.model.RelayEventType
+import dev.j3pf.outlookbridge.domain.model.WsServerFrame
+import dev.j3pf.outlookbridge.domain.ports.CalendarDeleteSyncInput
+import dev.j3pf.outlookbridge.domain.ports.CalendarSyncAdapter
+import dev.j3pf.outlookbridge.domain.ports.CalendarUpsertSyncInput
+import dev.j3pf.outlookbridge.domain.ports.NotificationDispatcher
+import dev.j3pf.outlookbridge.domain.ports.RelayApiClient
+import dev.j3pf.outlookbridge.domain.ports.RelayCallResult
+import dev.j3pf.outlookbridge.domain.ports.RelayError
+import dev.j3pf.outlookbridge.domain.ports.RelayWebSocketClient
+import dev.j3pf.outlookbridge.domain.ports.SettingsStore
+import dev.j3pf.outlookbridge.domain.ports.TokenStore
+import dev.j3pf.outlookbridge.domain.ports.WsClientEvent
+import dev.j3pf.outlookbridge.notifications.NotificationOutboxProcessor
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runTest
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+
+@OptIn(ExperimentalCoroutinesApi::class)
+@RunWith(RobolectricTestRunner::class)
+class SyncCoordinatorTest {
+
+    private lateinit var db: OutlookBridgeDatabase
+    private lateinit var localEventStore: RoomLocalEventStore
+    private lateinit var mappingStore: CalendarMappingStore
+    private lateinit var apiClient: FakeRelayApiClient
+    private lateinit var wsClient: FakeRelayWebSocketClient
+    private lateinit var calendarAdapter: FakeCalendarSyncAdapter
+    private lateinit var notificationDispatcher: FakeNotificationDispatcher
+    private lateinit var tokenStore: FakeTokenStore
+    private lateinit var settingsStore: FakeSettingsStore
+    private lateinit var coordinatorScope: CoroutineScope
+    private lateinit var coordinator: SyncCoordinator
+
+    @Before
+    fun setup() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        db = Room.inMemoryDatabaseBuilder(context, OutlookBridgeDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        localEventStore = RoomLocalEventStore(db)
+        mappingStore = RoomCalendarMappingStore(RoomCalendarMappingRepository(db.calendarMappingDao()))
+        apiClient = FakeRelayApiClient()
+        wsClient = FakeRelayWebSocketClient()
+        calendarAdapter = FakeCalendarSyncAdapter()
+        notificationDispatcher = FakeNotificationDispatcher()
+        tokenStore = FakeTokenStore("valid-token")
+        settingsStore = FakeSettingsStore(
+            AppSettings(
+                relayBaseUrl = "https://relay.example.com",
+                deviceId = "android-test-device",
+                backgroundServiceEnabled = true,
+                selectedCalendarId = 1L,
+                selectedCalendarAccountName = "OutlookBridgeLocal",
+                selectedCalendarAccountType = "LOCAL",
+                mailNotificationsEnabled = true,
+                calendarSyncEnabled = true,
+                hidePreviewOnLockScreen = false,
+            ),
+        )
+        coordinatorScope = CoroutineScope(SupervisorJob() + UnconfinedTestDispatcher())
+        coordinator = SyncCoordinator(
+            apiClient = apiClient,
+            webSocketClient = wsClient,
+            localEventStore = localEventStore,
+            calendarSyncAdapter = calendarAdapter,
+            notificationDispatcher = notificationDispatcher,
+            outboxProcessor = NotificationOutboxProcessor(localEventStore, notificationDispatcher),
+            tokenStore = tokenStore,
+            settingsStore = settingsStore,
+            nowIsoProvider = { "2026-12-15T12:30:00.000Z" },
+            scope = coordinatorScope,
+        )
+    }
+
+    @After
+    fun tearDown() {
+        coordinator.shutdown()
+        coordinatorScope.cancel()
+        db.close()
+    }
+
+    @Test
+    fun `catch-up paginates using last returned event seq and ignores higher page or calendar lastSeq`() = runTest {
+        apiClient.pagesBySinceSeq[0L] = RelayCallResult.Success(
+            EventsPage(
+                events = listOf(mailEvent(seq = 1, eventId = "e1", dedupeKey = "entry:1")),
+                hasMore = true,
+                lastSeq = 999L,
+            ),
+        )
+        apiClient.pagesBySinceSeq[1L] = RelayCallResult.Success(
+            EventsPage(
+                events = listOf(mailEvent(seq = 4, eventId = "e4", dedupeKey = "entry:4")),
+                hasMore = false,
+                lastSeq = 999L,
+            ),
+        )
+        apiClient.calendarSnapshotResult = RelayCallResult.Success(
+            CalendarSnapshot(items = emptyList(), lastSeq = 5000L),
+        )
+
+        val result = coordinator.refreshNow(triggerCalendarSnapshot = true)
+
+        assertTrue(result is SyncCycleResult.Success)
+        assertEquals(listOf(0L, 1L), apiClient.requestedSinceSeqs)
+        assertEquals(4L, localEventStore.getLastSeq())
+        assertEquals(4L, localEventStore.getLastAckSeq())
+        assertEquals(listOf(4L), apiClient.postedAcks)
+        assertEquals(2, notificationDispatcher.postedMailNotifications.size)
+        assertEquals(2, localEventStore.observeRecentMail(10).first().size)
+    }
+
+    @Test
+    fun `ws and rest overlap and out-of-order ws arrival deduplicate without skipping catch-up`() = runTest {
+        localEventStore.applyEventsAtomically(
+            listOf(mailEvent(seq = 10, eventId = "e10", dedupeKey = "entry:10")),
+            advanceCursor = true,
+        )
+        localEventStore.markNotificationPosted("e10")
+
+        // Pre-populate REST catch-up for seq 11..13 (where 13 overlaps with live WS frame 13 and same dedupeKey)
+        apiClient.pagesBySinceSeq[10L] = RelayCallResult.Success(
+            EventsPage(
+                events = listOf(
+                    mailEvent(seq = 11, eventId = "e11", dedupeKey = "entry:11"),
+                    mailEvent(seq = 12, eventId = "e12", dedupeKey = "entry:12"),
+                    mailEvent(seq = 13, eventId = "e13", dedupeKey = "entry:13"),
+                    mailEvent(seq = 14, eventId = "e14-alt", dedupeKey = "entry:13"),
+                ),
+                hasMore = false,
+                lastSeq = 14L,
+            ),
+        )
+        apiClient.calendarSnapshotResult = RelayCallResult.Success(CalendarSnapshot(emptyList(), 200L))
+
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val job = backgroundScope.launch(dispatcher) {
+            coordinator.runRealtimeSessionOnceForTest()
+        }
+        wsClient.emit(WsClientEvent.Connected)
+        wsClient.emit(WsClientEvent.Frame(WsServerFrame.Hello(lastSeq = 500L, serverTime = "2026-12-15T12:00:00Z")))
+        // Out-of-order WS event arrives while initial catch-up hasn't reached 13 yet
+        wsClient.emit(WsClientEvent.Frame(WsServerFrame.Event(mailEvent(seq = 13, eventId = "e13", dedupeKey = "entry:13"))))
+        advanceUntilIdle()
+
+        // Cursor must be 14 (not 500 from hello), and e13 + e14-alt (same dedupeKey) produce only 1 notification for entry:13
+        assertEquals(14L, localEventStore.getLastSeq())
+        val mails = localEventStore.observeRecentMail(20).first()
+        assertEquals(4, mails.size) // e10, e11, e12, e13
+        assertEquals(3, notificationDispatcher.postedMailNotifications.size) // e11, e12, e13
+        assertEquals(500L, coordinator.diagnostics.value.helloLastSeq)
+        job.cancel()
+    }
+
+    @Test
+    fun `sequence gap and daemon heartbeat update diagnostics without mail notifications`() = runTest {
+        localEventStore.applyEventsAtomically(
+            listOf(mailEvent(seq = 5, eventId = "e5", dedupeKey = "entry:5")),
+            advanceCursor = true,
+        )
+        localEventStore.markNotificationPosted("e5")
+        apiClient.pagesBySinceSeq[5L] = RelayCallResult.Success(
+            EventsPage(
+                events = listOf(
+                    RelayEvent(
+                        seq = 20,
+                        eventId = "hb-20",
+                        dedupeKey = "hb:20",
+                        type = RelayEventType.DaemonHeartbeat,
+                        occurredAt = "2026-12-15T12:15:00.000Z",
+                        receivedAt = "2026-12-15T12:15:01.000Z",
+                        payload = RelayEventPayload.DaemonHeartbeat(),
+                    ),
+                ),
+                hasMore = false,
+                lastSeq = 20L,
+            ),
+        )
+        apiClient.calendarSnapshotResult = RelayCallResult.Success(CalendarSnapshot(emptyList(), 20L))
+
+        val result = coordinator.refreshNow(triggerCalendarSnapshot = true)
+        assertTrue(result is SyncCycleResult.Success)
+        val diag = localEventStore.getDiagnosticsState()
+        assertTrue(diag.historyGapDetected)
+        assertNotNull(diag.historyGapDetail)
+        assertEquals("2026-12-15T12:15:00.000Z", diag.lastHeartbeatAt)
+        assertEquals(0, notificationDispatcher.postedMailNotifications.size)
+    }
+
+    @Test
+    fun `http 401 and ws 401 surface auth error, preserve cursor, and recover on token replacement`() = runTest {
+        localEventStore.applyEventsAtomically(
+            listOf(mailEvent(seq = 7, eventId = "e7", dedupeKey = "entry:7")),
+            advanceCursor = true,
+        )
+        apiClient.pagesBySinceSeq[7L] = RelayCallResult.Failure(RelayError.Unauthorized("unauthorized"))
+
+        val failed = coordinator.refreshNow(triggerCalendarSnapshot = false)
+        assertTrue(failed is SyncCycleResult.AuthFailure)
+        assertEquals(ConnectionState.AUTH_ERROR, coordinator.diagnostics.value.connectionState)
+        assertEquals(7L, localEventStore.getLastSeq())
+        assertTrue(apiClient.postedAcks.isEmpty())
+
+        // Token replaced
+        apiClient.pagesBySinceSeq[7L] = RelayCallResult.Success(
+            EventsPage(listOf(mailEvent(seq = 8, eventId = "e8", dedupeKey = "entry:8")), false, 8L),
+        )
+        apiClient.calendarSnapshotResult = RelayCallResult.Success(CalendarSnapshot(emptyList(), 8L))
+        coordinator.onTokenReplaced("new-valid-token")
+
+        assertEquals("new-valid-token", tokenStore.getToken())
+        assertEquals(8L, localEventStore.getLastSeq())
+        assertEquals(ConnectionState.CONNECTED, coordinator.diagnostics.value.connectionState)
+    }
+
+    @Test
+    fun `ws upgrade 401 transitions to AUTH_ERROR without throwing`() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val job = backgroundScope.launch(dispatcher) {
+            coordinator.runRealtimeSessionOnceForTest()
+        }
+        wsClient.emit(WsClientEvent.AuthRejected(401, "unauthorized"))
+        advanceUntilIdle()
+
+        assertEquals(ConnectionState.AUTH_ERROR, coordinator.diagnostics.value.connectionState)
+        assertFalse(localEventStore.getDiagnosticsState().lastError.isNullOrBlank())
+        job.cancel()
+    }
+
+    @Test
+    fun `calendar provider errors and denied permissions surface diagnostics without losing mail cursor`() = runTest {
+        apiClient.pagesBySinceSeq[0L] = RelayCallResult.Success(
+            EventsPage(
+                events = listOf(
+                    mailEvent(seq = 1, eventId = "e1", dedupeKey = "entry:1"),
+                    RelayEvent(
+                        seq = 2,
+                        eventId = "cal-2",
+                        dedupeKey = "cal:2",
+                        type = RelayEventType.CalendarUpsert,
+                        occurredAt = "2026-12-15T12:00:00.000Z",
+                        receivedAt = "2026-12-15T12:00:01.000Z",
+                        payload = RelayEventPayload.CalendarUpsert(
+                            calendarKey = "k1",
+                            globalAppointmentId = "g1",
+                            entryId = null,
+                            subject = "Standup",
+                            startUtc = "2026-12-15T14:00:00.000Z",
+                            endUtc = "2026-12-15T14:30:00.000Z",
+                            allDay = false,
+                            location = null,
+                            organizer = null,
+                            bodyPreview = null,
+                            isRecurring = false,
+                            meetingStatus = 1,
+                            responseStatus = 3,
+                            busyStatus = 2,
+                            reminderMinutes = 15,
+                        ),
+                    ),
+                ),
+                hasMore = false,
+                lastSeq = 2L,
+            ),
+        )
+        calendarAdapter.targetResult = CalendarTargetResult.PermissionDenied
+
+        val result = coordinator.refreshNow(triggerCalendarSnapshot = true)
+        assertTrue(result is SyncCycleResult.Success)
+        assertEquals(2L, localEventStore.getLastSeq())
+        assertEquals(1, notificationDispatcher.postedMailNotifications.size)
+        assertTrue(localEventStore.getDiagnosticsState().lastError?.contains("calendar", ignoreCase = true) == true)
+    }
+
+    private fun mailEvent(seq: Long, eventId: String, dedupeKey: String) = RelayEvent(
+        seq = seq,
+        eventId = eventId,
+        dedupeKey = dedupeKey,
+        type = RelayEventType.MailReceived,
+        occurredAt = "2026-12-15T12:00:00.000Z",
+        receivedAt = "2026-12-15T12:00:01.000Z",
+        payload = RelayEventPayload.MailReceived(
+            entryId = "entry-$seq",
+            conversationId = "conv-$seq",
+            folderName = "Inbox",
+            subject = "Subject $seq",
+            senderName = "Sender $seq",
+            senderEmailAddress = "sender$seq@example.com",
+            receivedTime = "2026-12-15T12:00:00.000Z",
+            unread = true,
+            importance = 1,
+            attachmentsCount = 0,
+            body = "Body $seq",
+            bodyPreview = "Preview $seq",
+        ),
+    )
+
+    private class FakeRelayApiClient : RelayApiClient {
+        val requestedSinceSeqs = mutableListOf<Long>()
+        val postedAcks = mutableListOf<Long>()
+        val pagesBySinceSeq = mutableMapOf<Long, RelayCallResult<EventsPage>>()
+        var calendarSnapshotResult: RelayCallResult<CalendarSnapshot> =
+            RelayCallResult.Success(CalendarSnapshot(emptyList(), 0L))
+
+        override suspend fun checkHealth(baseUrl: String): RelayCallResult<HealthStatus> =
+            RelayCallResult.Success(HealthStatus(true, "outlook-relay", "0.1.0", 10L, 0L, 1))
+
+        override suspend fun fetchEvents(baseUrl: String, token: String, sinceSeq: Long, limit: Int): RelayCallResult<EventsPage> {
+            requestedSinceSeqs += sinceSeq
+            return pagesBySinceSeq[sinceSeq]
+                ?: RelayCallResult.Success(EventsPage(emptyList(), false, sinceSeq))
+        }
+
+        override suspend fun fetchCalendarSnapshot(baseUrl: String, token: String, includeDeleted: Boolean): RelayCallResult<CalendarSnapshot> =
+            calendarSnapshotResult
+
+        override suspend fun postAck(baseUrl: String, token: String, deviceId: String, lastAckSeq: Long): RelayCallResult<AckReceipt> {
+            postedAcks += lastAckSeq
+            return RelayCallResult.Success(AckReceipt(true, lastAckSeq))
+        }
+    }
+
+    private class FakeRelayWebSocketClient : RelayWebSocketClient {
+        private val flow = MutableSharedFlow<WsClientEvent>(extraBufferCapacity = 16)
+        val sentAcks = mutableListOf<Long>()
+        override fun connect(baseUrl: String, token: String): Flow<WsClientEvent> = flow
+        suspend fun emit(event: WsClientEvent) = flow.emit(event)
+        override suspend fun sendAck(deviceId: String, lastAckSeq: Long): Boolean {
+            sentAcks += lastAckSeq
+            return true
+        }
+        override suspend fun sendPing(): Boolean = true
+        override fun close() = Unit
+    }
+
+    private class FakeCalendarSyncAdapter : CalendarSyncAdapter {
+        var targetResult: CalendarTargetResult = CalendarTargetResult.Ready(
+            CalendarTarget(1L, "Outlook Bridge", "OutlookBridgeLocal", "LOCAL", true, true, true),
+        )
+        override suspend fun listWritableCalendars(): CalendarListResult = CalendarListResult.Success(emptyList())
+        override suspend fun ensureOrCreateTargetCalendar(preferredCalendarId: Long?): CalendarTargetResult = targetResult
+        override suspend fun applyCalendarEvent(target: CalendarTarget, input: CalendarUpsertSyncInput): CalendarApplyOutcome =
+            CalendarApplyOutcome.Inserted(100L)
+        override suspend fun deleteCalendarEvent(target: CalendarTarget, input: CalendarDeleteSyncInput): CalendarDeleteOutcome =
+            CalendarDeleteOutcome.Deleted
+        override suspend fun reconcileSnapshot(target: CalendarTarget, snapshot: CalendarSnapshot): CalendarReconcileOutcome =
+            CalendarReconcileOutcome(snapshot.items.count { !it.deleted }, snapshot.items.count { it.deleted }, emptyList())
+    }
+
+    private class FakeNotificationDispatcher : NotificationDispatcher {
+        val postedMailNotifications = mutableListOf<NotificationOutboxEntry>()
+        override fun ensureChannels() = Unit
+        override fun postMailNotification(entry: NotificationOutboxEntry, hidePreviewOnLockScreen: Boolean): Boolean {
+            postedMailNotifications += entry
+            return true
+        }
+        override fun postCalendarSyncSummary(updatedCount: Int, deletedCount: Int, errorMessage: String?) = Unit
+        override fun updateRelayStatusNotification(statusText: String) = Unit
+    }
+
+    private class FakeTokenStore(private var token: String?) : TokenStore {
+        override suspend fun getToken(): String? = token
+        override suspend fun saveToken(token: String) {
+            this.token = token
+        }
+        override suspend fun clearToken() {
+            this.token = null
+        }
+    }
+
+    private class FakeSettingsStore(initial: AppSettings) : SettingsStore {
+        private val state = MutableStateFlow(initial)
+        override val settings: Flow<AppSettings> = state
+        override suspend fun getSettings(): AppSettings = state.value
+        override suspend fun updateRelayBaseUrl(url: String) {
+            state.value = state.value.copy(relayBaseUrl = url)
+        }
+        override suspend fun updateBackgroundServiceEnabled(enabled: Boolean) {
+            state.value = state.value.copy(backgroundServiceEnabled = enabled)
+        }
+        override suspend fun updateSelectedCalendar(calendarId: Long?, accountName: String?, accountType: String?) {
+            state.value = state.value.copy(
+                selectedCalendarId = calendarId,
+                selectedCalendarAccountName = accountName,
+                selectedCalendarAccountType = accountType,
+            )
+        }
+        override suspend fun updateNotificationPrefs(mailEnabled: Boolean, calendarSyncEnabled: Boolean, hideLockScreenPreview: Boolean) {
+            state.value = state.value.copy(
+                mailNotificationsEnabled = mailEnabled,
+                calendarSyncEnabled = calendarSyncEnabled,
+                hidePreviewOnLockScreen = hideLockScreenPreview,
+            )
+        }
+    }
+}
