@@ -23,6 +23,8 @@ import dev.j3pf.outlookbridge.domain.ports.CalendarSyncAdapter
 import dev.j3pf.outlookbridge.domain.ports.CalendarTargetResult
 import dev.j3pf.outlookbridge.domain.ports.CalendarUpsertSyncInput
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /** CalendarContract adapter; the mapping store keeps provider identity separate from provider APIs. */
@@ -32,6 +34,7 @@ class AndroidCalendarSyncAdapter(
 ) : CalendarSyncAdapter {
     private val resolver: ContentResolver
         get() = context.contentResolver
+    private val mutationMutex = Mutex()
 
     override suspend fun listWritableCalendars(): CalendarListResult = withContext(Dispatchers.IO) {
         if (!hasCalendarPermissions()) return@withContext CalendarListResult.PermissionDenied
@@ -45,63 +48,76 @@ class AndroidCalendarSyncAdapter(
     }
 
     override suspend fun ensureOrCreateTargetCalendar(preferredCalendarId: Long?): CalendarTargetResult =
-        withContext(Dispatchers.IO) {
-            if (!hasCalendarPermissions()) return@withContext CalendarTargetResult.PermissionDenied
-            val calendars = try {
-                queryWritableCalendars()
-            } catch (error: SecurityException) {
-                return@withContext CalendarTargetResult.Error(error.message ?: "Calendar provider access was denied.")
-            } catch (error: IllegalArgumentException) {
-                return@withContext CalendarTargetResult.Error(error.message ?: "Calendar provider rejected the calendar query.")
+        mutationMutex.withLock {
+            withContext(Dispatchers.IO) {
+                if (!hasCalendarPermissions()) return@withContext CalendarTargetResult.PermissionDenied
+                val calendars = try {
+                    queryWritableCalendars()
+                } catch (error: SecurityException) {
+                    return@withContext CalendarTargetResult.Error(error.message ?: "Calendar provider access was denied.")
+                } catch (error: IllegalArgumentException) {
+                    return@withContext CalendarTargetResult.Error(error.message ?: "Calendar provider rejected the calendar query.")
+                }
+
+                calendars.firstOrNull { it.isLocalDedicated }?.let {
+                    return@withContext CalendarTargetResult.Ready(it)
+                }
+
+                val localCalendar = tryCreateDedicatedCalendar()
+                if (localCalendar != null) return@withContext CalendarTargetResult.Ready(localCalendar)
+
+                val preferred = calendars.firstOrNull { it.calendarId == preferredCalendarId && it.isWritable }
+                if (preferred != null) return@withContext CalendarTargetResult.Ready(preferred)
+                CalendarTargetResult.SelectionRequired(
+                    reason = if (calendars.isEmpty()) "No writable calendar is available." else "Select a writable calendar.",
+                    available = calendars,
+                )
             }
-
-            calendars.firstOrNull { it.isLocalDedicated }?.let {
-                return@withContext CalendarTargetResult.Ready(it)
-            }
-
-            val localCalendar = tryCreateDedicatedCalendar()
-            if (localCalendar != null) return@withContext CalendarTargetResult.Ready(localCalendar)
-
-            val preferred = calendars.firstOrNull { it.calendarId == preferredCalendarId && it.isWritable }
-            if (preferred != null) return@withContext CalendarTargetResult.Ready(preferred)
-            CalendarTargetResult.SelectionRequired(
-                reason = if (calendars.isEmpty()) "No writable calendar is available." else "Select a writable calendar.",
-                available = calendars,
-            )
         }
 
     override suspend fun applyCalendarEvent(
         target: CalendarTarget,
         input: CalendarUpsertSyncInput,
-    ): CalendarApplyOutcome = withContext(Dispatchers.IO) {
-        applyCalendarEvent(target, input, CalendarFieldMapper.computeUpsertContentHash(input.payload))
+    ): CalendarApplyOutcome = mutationMutex.withLock {
+        withContext(Dispatchers.IO) {
+            applyCalendarEventLocked(target, input, CalendarFieldMapper.computeUpsertContentHash(input.payload))
+        }
     }
 
     override suspend fun deleteCalendarEvent(
         target: CalendarTarget,
         input: CalendarDeleteSyncInput,
-    ): CalendarDeleteOutcome = withContext(Dispatchers.IO) {
-        if (!hasCalendarPermissions()) return@withContext CalendarDeleteOutcome.PermissionDenied
-        if (!target.isWritable) return@withContext CalendarDeleteOutcome.ProviderError("Selected calendar is not writable.")
+    ): CalendarDeleteOutcome = mutationMutex.withLock {
+        withContext(Dispatchers.IO) {
+            deleteCalendarEventLocked(target, input)
+        }
+    }
+
+    private suspend fun deleteCalendarEventLocked(
+        target: CalendarTarget,
+        input: CalendarDeleteSyncInput,
+    ): CalendarDeleteOutcome {
+        if (!hasCalendarPermissions()) return CalendarDeleteOutcome.PermissionDenied
+        if (!target.isWritable) return CalendarDeleteOutcome.ProviderError("Selected calendar is not writable.")
         val mapping = mappingStore.get(input.calendarKey)
-        if (mapping != null && input.seq < mapping.updatedSeq) return@withContext CalendarDeleteOutcome.AlreadyAbsent
+        if (mapping != null && input.seq < mapping.updatedSeq) return CalendarDeleteOutcome.AlreadyAbsent
         val writable = try {
             targetStillWritable(target)
         } catch (error: SecurityException) {
-            return@withContext CalendarDeleteOutcome.ProviderError(error.message ?: "Calendar provider access was denied.")
+            return CalendarDeleteOutcome.ProviderError(error.message ?: "Calendar provider access was denied.")
         } catch (error: IllegalArgumentException) {
-            return@withContext CalendarDeleteOutcome.ProviderError(error.message ?: "Calendar provider rejected the query.")
+            return CalendarDeleteOutcome.ProviderError(error.message ?: "Calendar provider rejected the query.")
         }
-        if (!writable) return@withContext CalendarDeleteOutcome.ProviderError("Selected calendar is no longer writable.")
+        if (!writable) return CalendarDeleteOutcome.ProviderError("Selected calendar is no longer writable.")
 
-        try {
+        return try {
             var event = mapping?.androidEventId?.let { queryEventById(it) }
             val mappedEventIsInAnotherCalendar = event != null && event.calendarId != target.calendarId
             if (mappedEventIsInAnotherCalendar) event = null
             if (event == null) {
                 if (!mappedEventIsInAnotherCalendar) mapping?.androidEventId?.let(::deleteReminders)
                 if (mapping != null && !target.syncIdSupported) {
-                    return@withContext CalendarDeleteOutcome.ProviderError("Calendar provider does not support _SYNC_ID.")
+                    return CalendarDeleteOutcome.ProviderError("Calendar provider does not support _SYNC_ID.")
                 }
                 event = findEventBySyncId(target.calendarId, input.calendarKey)
             }
@@ -129,36 +145,38 @@ class AndroidCalendarSyncAdapter(
     override suspend fun reconcileSnapshot(
         target: CalendarTarget,
         snapshot: CalendarSnapshot,
-    ): CalendarReconcileOutcome = withContext(Dispatchers.IO) {
-        var upserted = 0
-        var deleted = 0
-        val errors = mutableListOf<String>()
-        snapshot.items.forEach { item ->
-            val existing = mappingStore.get(item.calendarKey)
-            if (existing != null && item.updatedSeq < existing.updatedSeq) return@forEach
-            if (item.deleted) {
-                when (val outcome = deleteCalendarEvent(target, CalendarDeleteSyncInput(item.updatedSeq, item.calendarKey))) {
-                    CalendarDeleteOutcome.Deleted, CalendarDeleteOutcome.AlreadyAbsent -> deleted++
-                    CalendarDeleteOutcome.PermissionDenied -> errors += "Permission denied while deleting ${item.calendarKey}."
-                    is CalendarDeleteOutcome.ProviderError -> errors += outcome.message
-                }
-            } else {
-                val payload = item.toUpsertPayload()
-                when (val outcome = applyCalendarEvent(
-                    target,
-                    CalendarUpsertSyncInput(item.updatedSeq, payload),
-                    item.contentHash,
-                )) {
-                    is CalendarApplyOutcome.Inserted, is CalendarApplyOutcome.Updated, is CalendarApplyOutcome.Unchanged -> upserted++
-                    CalendarApplyOutcome.PermissionDenied -> errors += "Permission denied while applying ${item.calendarKey}."
-                    is CalendarApplyOutcome.ProviderError -> errors += outcome.message
+    ): CalendarReconcileOutcome = mutationMutex.withLock {
+        withContext(Dispatchers.IO) {
+            var upserted = 0
+            var deleted = 0
+            val errors = mutableListOf<String>()
+            snapshot.items.forEach { item ->
+                val existing = mappingStore.get(item.calendarKey)
+                if (existing != null && item.updatedSeq < existing.updatedSeq) return@forEach
+                if (item.deleted) {
+                    when (val outcome = deleteCalendarEventLocked(target, CalendarDeleteSyncInput(item.updatedSeq, item.calendarKey))) {
+                        CalendarDeleteOutcome.Deleted, CalendarDeleteOutcome.AlreadyAbsent -> deleted++
+                        CalendarDeleteOutcome.PermissionDenied -> errors += "Permission denied while deleting ${item.calendarKey}."
+                        is CalendarDeleteOutcome.ProviderError -> errors += outcome.message
+                    }
+                } else {
+                    val payload = item.toUpsertPayload()
+                    when (val outcome = applyCalendarEventLocked(
+                        target,
+                        CalendarUpsertSyncInput(item.updatedSeq, payload),
+                        item.contentHash,
+                    )) {
+                        is CalendarApplyOutcome.Inserted, is CalendarApplyOutcome.Updated, is CalendarApplyOutcome.Unchanged -> upserted++
+                        CalendarApplyOutcome.PermissionDenied -> errors += "Permission denied while applying ${item.calendarKey}."
+                        is CalendarApplyOutcome.ProviderError -> errors += outcome.message
+                    }
                 }
             }
+            CalendarReconcileOutcome(upsertedCount = upserted, deletedCount = deleted, errors = errors)
         }
-        CalendarReconcileOutcome(upsertedCount = upserted, deletedCount = deleted, errors = errors)
     }
 
-    private suspend fun applyCalendarEvent(
+    private suspend fun applyCalendarEventLocked(
         target: CalendarTarget,
         input: CalendarUpsertSyncInput,
         contentHash: String,

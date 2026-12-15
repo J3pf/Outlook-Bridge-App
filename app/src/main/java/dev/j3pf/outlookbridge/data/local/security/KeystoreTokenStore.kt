@@ -33,7 +33,13 @@ class KeystoreTokenStore(
     override suspend fun getToken(): String? = mutex.withLock {
         withContext(Dispatchers.IO) {
             if (!tokenFile.isFile) return@withContext null
-            val blob = FileInputStream(tokenFile).use { input -> decode(input.readBytes()) }
+            val blob = try {
+                FileInputStream(tokenFile).use { input -> decode(input.readBytes()) }
+            } catch (_: IllegalArgumentException) {
+                return@withContext null
+            } catch (_: IOException) {
+                return@withContext null
+            }
             val plaintext = cipherProvider.decrypt(blob)
             try {
                 plaintext.toString(Charsets.UTF_8)
@@ -46,11 +52,23 @@ class KeystoreTokenStore(
     override suspend fun saveToken(token: String) = mutex.withLock {
         withContext(Dispatchers.IO) {
             val plaintext = token.toByteArray(Charsets.UTF_8)
+            val tmpFile = File(tokenFile.parentFile, "$TOKEN_FILE_NAME.tmp")
             try {
                 val encoded = encode(cipherProvider.encrypt(plaintext))
-                FileOutputStream(tokenFile).use { output -> output.write(encoded) }
+                FileOutputStream(tmpFile).use { output ->
+                    output.write(encoded)
+                    output.fd.sync()
+                }
+                if (!tmpFile.renameTo(tokenFile)) {
+                    FileOutputStream(tokenFile).use { output ->
+                        output.write(encoded)
+                        output.fd.sync()
+                    }
+                    tmpFile.delete()
+                }
             } finally {
                 plaintext.fill(0)
+                if (tmpFile.exists()) tmpFile.delete()
             }
         }
     }

@@ -223,6 +223,45 @@ class RoomLocalEventStoreTest {
         assertEquals(configured, reopened)
     }
 
+    @Test
+    fun `reopened file database preserves cursor and deduplicates repeated mail without re-enqueuing outbox`() = runBlocking {
+        val dbFile = File(context.cacheDir, "restart-dedupe-${UUID.randomUUID()}.db")
+        try {
+            val firstDb = Room.databaseBuilder(context, OutlookBridgeDatabase::class.java, dbFile.absolutePath)
+                .allowMainThreadQueries()
+                .build()
+            val firstStore = RoomLocalEventStore(firstDb)
+            val firstApply = firstStore.applyEventsAtomically(
+                listOf(mailEvent(seq = 1L, eventId = "evt-restart-1", dedupeKey = "entry:restart-1")),
+                advanceCursor = true,
+            )
+            assertEquals(1, firstApply.newlyAppliedCount)
+            firstStore.markNotificationPosted("evt-restart-1")
+            firstDb.close()
+
+            val reopenedDb = Room.databaseBuilder(context, OutlookBridgeDatabase::class.java, dbFile.absolutePath)
+                .allowMainThreadQueries()
+                .build()
+            val reopenedStore = RoomLocalEventStore(reopenedDb)
+            assertEquals(1L, reopenedStore.getLastSeq())
+
+            val replay = reopenedStore.applyEventsAtomically(
+                listOf(
+                    mailEvent(seq = 1L, eventId = "evt-restart-1", dedupeKey = "entry:restart-1"),
+                    mailEvent(seq = 2L, eventId = "evt-restart-2", dedupeKey = "entry:restart-1"),
+                ),
+                advanceCursor = true,
+            )
+            assertEquals(0, replay.newlyAppliedCount)
+            assertTrue(reopenedStore.getPendingNotificationOutbox().isEmpty())
+            assertEquals(1, reopenedStore.observeRecentMail(10).first().size)
+            assertEquals(2L, reopenedStore.getLastSeq())
+            reopenedDb.close()
+        } finally {
+            dbFile.delete()
+        }
+    }
+
     private fun newStore(): LocalEventStore = RoomLocalEventStore(database())
 
     private fun database(): OutlookBridgeDatabase {

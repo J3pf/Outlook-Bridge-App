@@ -63,8 +63,12 @@ class SyncCoordinator(
     private val settingsStore: SettingsStore,
     private val nowIsoProvider: () -> String = { Instant.now().toString() },
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    private val backoffSleeper: suspend (Long, CompletableDeferred<Unit>) -> Unit = { delayMs, signal ->
+        withTimeoutOrNull(delayMs) { signal.await() }
+    },
 ) {
     private val refreshMutex = Mutex()
+    private val calendarMutex = Mutex()
     private val wsLoopActive = AtomicBoolean(false)
     private val reconnectAttempt = AtomicInteger(0)
 
@@ -164,7 +168,7 @@ class SyncCoordinator(
         realtimeJob = scope.launch {
             while (wsLoopActive.get()) {
                 val settings = settingsStore.getSettings()
-                val token = tokenStore.getToken()
+                val token = safeGetToken()
                 if (!settings.backgroundServiceEnabled) {
                     setConnectionState(ConnectionState.DISCONNECTED)
                     break
@@ -186,9 +190,7 @@ class SyncCoordinator(
                 val attempt = reconnectAttempt.getAndIncrement()
                 val delayMs = BackoffPolicy.nextDelayMillis(attempt)
                 val signal = CompletableDeferred<Unit>().also { reconnectSignal = it }
-                withTimeoutOrNull(delayMs) {
-                    signal.await()
-                }
+                backoffSleeper(delayMs, signal)
             }
         }
     }
@@ -303,12 +305,13 @@ class SyncCoordinator(
     private suspend fun handleWsFrame(settings: AppSettings, frame: WsServerFrame) {
         when (frame) {
             is WsServerFrame.Hello -> {
-                reconnectAttempt.set(0)
                 localEventStore.recordSyncMetadata(helloLastSeq = frame.lastSeq)
             }
 
             is WsServerFrame.Event -> {
-                reconnectAttempt.set(0)
+                if (initialCatchUpDone) {
+                    reconnectAttempt.set(0)
+                }
                 val currentSeq = localEventStore.getLastSeq()
                 val contiguous = initialCatchUpDone && frame.event.seq == currentSeq + 1L
                 val applyResult = localEventStore.applyEventsAtomically(
@@ -343,7 +346,7 @@ class SyncCoordinator(
 
     suspend fun refreshNow(triggerCalendarSnapshot: Boolean = true): SyncCycleResult = refreshMutex.withLock {
         val settings = settingsStore.getSettings()
-        val token = tokenStore.getToken()
+        val token = safeGetToken()
         if (settings.relayBaseUrl.isBlank() || token.isNullOrBlank()) {
             val msg = "Relay URL or mobile token is not configured."
             localEventStore.recordSyncMetadata(lastError = msg)
@@ -441,59 +444,68 @@ class SyncCoordinator(
             return null
         }
 
-        val target = resolveCalendarTarget(settings) ?: return localEventStore.getDiagnosticsState().lastError
-        var lastCalError: String? = null
-        var updatedCount = 0
-        var deletedCount = 0
+        return calendarMutex.withLock {
+            val target = resolveCalendarTarget(settings) ?: return@withLock localEventStore.getDiagnosticsState().lastError
+            var lastCalError: String? = null
+            var updatedCount = 0
+            var deletedCount = 0
 
-        for (upsert in applied.calendarUpserts) {
-            when (val outcome = calendarSyncAdapter.applyCalendarEvent(target, upsert)) {
-                is CalendarApplyOutcome.Inserted, is CalendarApplyOutcome.Updated -> updatedCount++
-                is CalendarApplyOutcome.Unchanged -> Unit
-                CalendarApplyOutcome.PermissionDenied -> {
-                    lastCalError = "Calendar permission denied."
-                }
-                is CalendarApplyOutcome.ProviderError -> {
-                    lastCalError = outcome.message
-                }
-            }
-        }
-        for (delete in applied.calendarDeletes) {
-            when (val outcome = calendarSyncAdapter.deleteCalendarEvent(target, delete)) {
-                CalendarDeleteOutcome.Deleted -> deletedCount++
-                CalendarDeleteOutcome.AlreadyAbsent -> Unit
-                CalendarDeleteOutcome.PermissionDenied -> {
-                    lastCalError = "Calendar permission denied."
-                }
-                is CalendarDeleteOutcome.ProviderError -> {
-                    lastCalError = outcome.message
+            for (upsert in applied.calendarUpserts) {
+                when (val outcome = calendarSyncAdapter.applyCalendarEvent(target, upsert)) {
+                    is CalendarApplyOutcome.Inserted, is CalendarApplyOutcome.Updated -> updatedCount++
+                    is CalendarApplyOutcome.Unchanged -> Unit
+                    CalendarApplyOutcome.PermissionDenied -> {
+                        lastCalError = "Calendar permission denied."
+                    }
+                    is CalendarApplyOutcome.ProviderError -> {
+                        lastCalError = outcome.message
+                    }
                 }
             }
+            for (delete in applied.calendarDeletes) {
+                when (val outcome = calendarSyncAdapter.deleteCalendarEvent(target, delete)) {
+                    CalendarDeleteOutcome.Deleted -> deletedCount++
+                    CalendarDeleteOutcome.AlreadyAbsent -> Unit
+                    CalendarDeleteOutcome.PermissionDenied -> {
+                        lastCalError = "Calendar permission denied."
+                    }
+                    is CalendarDeleteOutcome.ProviderError -> {
+                        lastCalError = outcome.message
+                    }
+                }
+            }
+            if (lastCalError != null) {
+                localEventStore.recordSyncMetadata(lastError = lastCalError)
+                notificationDispatcher.postCalendarSyncSummary(updatedCount, deletedCount, lastCalError)
+            }
+            lastCalError
         }
-        if (lastCalError != null) {
-            localEventStore.recordSyncMetadata(lastError = lastCalError)
-            notificationDispatcher.postCalendarSyncSummary(updatedCount, deletedCount, lastCalError)
-        }
-        return lastCalError
     }
 
-    private suspend fun reconcileCalendarSnapshot(settings: AppSettings, token: String): String? {
-        val target = resolveCalendarTarget(settings) ?: return localEventStore.getDiagnosticsState().lastError
-        return when (val snapRes = apiClient.fetchCalendarSnapshot(settings.relayBaseUrl, token, includeDeleted = true)) {
-            is RelayCallResult.Success -> {
-                val outcome = calendarSyncAdapter.reconcileSnapshot(target, snapRes.value)
-                outcome.errors.firstOrNull()?.also { err ->
-                    localEventStore.recordSyncMetadata(lastError = err)
-                    notificationDispatcher.postCalendarSyncSummary(outcome.upsertedCount, outcome.deletedCount, err)
+    private suspend fun reconcileCalendarSnapshot(settings: AppSettings, token: String): String? =
+        calendarMutex.withLock {
+            val target = resolveCalendarTarget(settings) ?: return@withLock localEventStore.getDiagnosticsState().lastError
+            when (val snapRes = apiClient.fetchCalendarSnapshot(settings.relayBaseUrl, token, includeDeleted = true)) {
+                is RelayCallResult.Success -> {
+                    val outcome = calendarSyncAdapter.reconcileSnapshot(target, snapRes.value)
+                    outcome.errors.firstOrNull()?.also { err ->
+                        localEventStore.recordSyncMetadata(lastError = err)
+                        notificationDispatcher.postCalendarSyncSummary(outcome.upsertedCount, outcome.deletedCount, err)
+                    }
                 }
-            }
-            is RelayCallResult.Failure -> {
-                if (snapRes.error is RelayError.Unauthorized) {
-                    setConnectionState(ConnectionState.AUTH_ERROR)
+                is RelayCallResult.Failure -> {
+                    if (snapRes.error is RelayError.Unauthorized) {
+                        setConnectionState(ConnectionState.AUTH_ERROR)
+                    }
+                    snapRes.error.message.also { localEventStore.recordSyncMetadata(lastError = it) }
                 }
-                snapRes.error.message.also { localEventStore.recordSyncMetadata(lastError = it) }
             }
         }
+
+    private suspend fun safeGetToken(): String? = try {
+        tokenStore.getToken()
+    } catch (_: Exception) {
+        null
     }
 
     private suspend fun resolveCalendarTarget(settings: AppSettings): CalendarTarget? {

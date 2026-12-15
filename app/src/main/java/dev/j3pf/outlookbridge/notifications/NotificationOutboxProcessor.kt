@@ -3,14 +3,18 @@ package dev.j3pf.outlookbridge.notifications
 import dev.j3pf.outlookbridge.domain.model.NotificationOutboxStatus
 import dev.j3pf.outlookbridge.domain.ports.LocalEventStore
 import dev.j3pf.outlookbridge.domain.ports.NotificationDispatcher
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 class NotificationOutboxProcessor(
     private val localEventStore: LocalEventStore,
     private val notificationDispatcher: NotificationDispatcher,
 ) {
-    suspend fun processPending(hidePreviewOnLockScreen: Boolean): Int {
+    private val processMutex = Mutex()
+
+    suspend fun processPending(hidePreviewOnLockScreen: Boolean): Int = processMutex.withLock {
         val pending = localEventStore.getPendingNotificationOutbox()
-        if (pending.isEmpty()) return 0
+        if (pending.isEmpty()) return@withLock 0
 
         notificationDispatcher.ensureChannels()
         var postedCount = 0
@@ -21,6 +25,6 @@ class NotificationOutboxProcessor(
                 postedCount++
             }
         }
-        return postedCount
+        postedCount
     }
 }

@@ -44,6 +44,7 @@ internal class FakeCalendarProvider : ContentProvider() {
 
     override fun onCreate(): Boolean = true
 
+    @Synchronized
     override fun query(
         uri: Uri,
         projection: Array<out String>?,
@@ -73,6 +74,7 @@ internal class FakeCalendarProvider : ContentProvider() {
         }
     }
 
+    @Synchronized
     override fun insert(uri: Uri, values: ContentValues?): Uri {
         val input = values ?: ContentValues()
         when (uri.pathSegments.firstOrNull()) {
@@ -103,6 +105,7 @@ internal class FakeCalendarProvider : ContentProvider() {
         }
     }
 
+    @Synchronized
     override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int {
         val rows = table(uri)
         val uriId = uri.pathSegments.lastOrNull()?.toLongOrNull()
@@ -117,6 +120,7 @@ internal class FakeCalendarProvider : ContentProvider() {
         return changed
     }
 
+    @Synchronized
     override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int {
         val rows = table(uri)
         val uriId = uri.pathSegments.lastOrNull()?.toLongOrNull()
@@ -146,6 +150,7 @@ internal class FakeCalendarProvider : ContentProvider() {
         )
     }
 
+    @Synchronized
     fun eventCount(): Int = events.size
     fun reminderCount(): Int = reminders.size
     fun event(id: Long): Map<String, Any?>? = events[id]

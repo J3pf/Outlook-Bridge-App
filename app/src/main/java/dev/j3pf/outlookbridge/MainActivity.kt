@@ -106,6 +106,7 @@ class MainActivity : ComponentActivity() {
     private fun handleNotificationIntent(intent: Intent?) {
         val mailEventId = intent?.getStringExtra(AndroidNotificationDispatcher.EXTRA_MAIL_EVENT_ID)
         if (!mailEventId.isNullOrBlank()) {
+            intent.removeExtra(AndroidNotificationDispatcher.EXTRA_MAIL_EVENT_ID)
             viewModel.openMailDetail(mailEventId)
         }
     }

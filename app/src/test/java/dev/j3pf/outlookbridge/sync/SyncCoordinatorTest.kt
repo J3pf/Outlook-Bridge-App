@@ -46,7 +46,16 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.test.StandardTestDispatcher
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.withTimeout
+import org.robolectric.Shadows.shadowOf
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
@@ -186,6 +195,13 @@ class SyncCoordinatorTest {
         wsClient.emit(WsClientEvent.Frame(WsServerFrame.Hello(lastSeq = 500L, serverTime = "2026-12-15T12:00:00Z")))
         // Out-of-order WS event arrives while initial catch-up hasn't reached 13 yet
         wsClient.emit(WsClientEvent.Frame(WsServerFrame.Event(mailEvent(seq = 13, eventId = "e13", dedupeKey = "entry:13"))))
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            withTimeout(2_000) {
+                while (localEventStore.getLastSeq() < 14L) {
+                    delay(10)
+                }
+            }
+        }
         advanceUntilIdle()
 
         // Cursor must be 14 (not 500 from hello), and e13 + e14-alt (same dedupeKey) produce only 1 notification for entry:13
@@ -315,6 +331,201 @@ class SyncCoordinatorTest {
         assertEquals(2L, localEventStore.getLastSeq())
         assertEquals(1, notificationDispatcher.postedMailNotifications.size)
         assertTrue(localEventStore.getDiagnosticsState().lastError?.contains("calendar", ignoreCase = true) == true)
+    }
+
+    @Test
+    fun `onNetworkAvailable triggers catch-up sync when background service is enabled`() = runTest {
+        apiClient.pagesBySinceSeq[0L] = RelayCallResult.Success(
+            EventsPage(listOf(mailEvent(seq = 1, eventId = "net-1", dedupeKey = "entry:net-1")), false, 1L),
+        )
+        apiClient.calendarSnapshotResult = RelayCallResult.Success(CalendarSnapshot(emptyList(), 1L))
+
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val monitor = ConnectivityMonitor(context) {
+            coordinator.onNetworkAvailable()
+        }
+        monitor.register()
+        coordinator.startRealtimeSync()
+        wsClient.emit(WsClientEvent.Connected)
+        advanceUntilIdle()
+        assertEquals(1L, localEventStore.getLastSeq())
+
+        apiClient.pagesBySinceSeq[1L] = RelayCallResult.Success(
+            EventsPage(listOf(mailEvent(seq = 2, eventId = "net-2", dedupeKey = "entry:net-2")), false, 2L),
+        )
+        coordinator.onNetworkAvailable()
+        advanceUntilIdle()
+        monitor.unregister()
+        coordinator.stopRealtimeSync()
+
+        assertEquals(2L, localEventStore.getLastSeq())
+        assertEquals(2, notificationDispatcher.postedMailNotifications.size)
+    }
+
+    @Test
+    fun `ws reconnect backoff does not reset on hello alone when socket drops immediately`() = runTest {
+        val attempts = AtomicInteger(0)
+        val recordedDelays = mutableListOf<Long>()
+        val flappingWs = object : RelayWebSocketClient {
+            override fun connect(baseUrl: String, token: String): Flow<WsClientEvent> = flow {
+                attempts.incrementAndGet()
+                emit(WsClientEvent.Connected)
+                emit(WsClientEvent.Frame(WsServerFrame.Hello(lastSeq = 5L, serverTime = "2026-12-15T12:00:00Z")))
+                emit(WsClientEvent.Disconnected("dropped immediately", isError = true))
+            }
+            override suspend fun sendAck(deviceId: String, lastAckSeq: Long) = true
+            override suspend fun sendPing() = true
+            override fun close() = Unit
+        }
+        // Fail REST catch-up so initialCatchUpDone never becomes true, simulating unstable flap
+        apiClient.pagesBySinceSeq[0L] = RelayCallResult.Failure(RelayError.NetworkFailure("offline"))
+        val flapScope = CoroutineScope(SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
+        lateinit var flapCoordinator: SyncCoordinator
+        flapCoordinator = SyncCoordinator(
+            apiClient = apiClient,
+            webSocketClient = flappingWs,
+            localEventStore = localEventStore,
+            calendarSyncAdapter = calendarAdapter,
+            notificationDispatcher = notificationDispatcher,
+            outboxProcessor = NotificationOutboxProcessor(localEventStore, notificationDispatcher),
+            tokenStore = tokenStore,
+            settingsStore = settingsStore,
+            scope = flapScope,
+            backoffSleeper = { delayMs, _ ->
+                recordedDelays += delayMs
+                if (recordedDelays.size >= 4) {
+                    flapCoordinator.stopRealtimeSync()
+                }
+            },
+        )
+        try {
+            flapCoordinator.startRealtimeSync()
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                withTimeout(2_000) {
+                    while (recordedDelays.size < 4) {
+                        delay(10)
+                    }
+                }
+            }
+            assertEquals(4, attempts.get())
+            assertTrue("Expected exponential growth despite Hello, got $recordedDelays", recordedDelays[1] > recordedDelays[0])
+            assertTrue("Expected exponential growth at attempt 2, got $recordedDelays", recordedDelays[2] > recordedDelays[1])
+            assertTrue("Expected delays capped at 60s, got $recordedDelays", recordedDelays.all { it <= 60_000L })
+        } finally {
+            flapCoordinator.shutdown()
+            flapScope.cancel()
+        }
+    }
+
+    @Test
+    fun `concurrent ws calendar upsert and snapshot reconcile serialize calendar adapter mutations`() = runTest {
+        val concurrentCounter = AtomicInteger(0)
+        val maxConcurrent = AtomicInteger(0)
+        val trackingAdapter = object : CalendarSyncAdapter {
+            override suspend fun listWritableCalendars() = CalendarListResult.Success(emptyList())
+            override suspend fun ensureOrCreateTargetCalendar(preferredCalendarId: Long?) =
+                CalendarTargetResult.Ready(CalendarTarget(1L, "Outlook Bridge", "OutlookBridgeLocal", "LOCAL", true, true))
+
+            override suspend fun applyCalendarEvent(target: CalendarTarget, input: CalendarUpsertSyncInput): CalendarApplyOutcome {
+                val now = concurrentCounter.incrementAndGet()
+                maxConcurrent.accumulateAndGet(now, ::maxOf)
+                delay(25)
+                concurrentCounter.decrementAndGet()
+                return CalendarApplyOutcome.Inserted(10L)
+            }
+
+            override suspend fun deleteCalendarEvent(target: CalendarTarget, input: CalendarDeleteSyncInput) =
+                CalendarDeleteOutcome.Deleted
+
+            override suspend fun reconcileSnapshot(target: CalendarTarget, snapshot: CalendarSnapshot): CalendarReconcileOutcome {
+                val now = concurrentCounter.incrementAndGet()
+                maxConcurrent.accumulateAndGet(now, ::maxOf)
+                delay(25)
+                concurrentCounter.decrementAndGet()
+                return CalendarReconcileOutcome(1, 0, emptyList())
+            }
+        }
+        val calCoordinator = SyncCoordinator(
+            apiClient = apiClient,
+            webSocketClient = wsClient,
+            localEventStore = localEventStore,
+            calendarSyncAdapter = trackingAdapter,
+            notificationDispatcher = notificationDispatcher,
+            outboxProcessor = NotificationOutboxProcessor(localEventStore, notificationDispatcher),
+            tokenStore = tokenStore,
+            settingsStore = settingsStore,
+            scope = coordinatorScope,
+        )
+        apiClient.calendarSnapshotResult = RelayCallResult.Success(
+            CalendarSnapshot(
+                listOf(
+                    CalendarSnapshotItem(
+                        calendarKey = "k|1",
+                        globalAppointmentId = "k",
+                        entryId = null,
+                        subject = "Sync",
+                        startUtc = "2026-12-15T14:00:00Z",
+                        endUtc = "2026-12-15T15:00:00Z",
+                        allDay = false,
+                        location = null,
+                        organizer = null,
+                        bodyPreview = null,
+                        isRecurring = false,
+                        meetingStatus = 1,
+                        responseStatus = 3,
+                        busyStatus = 2,
+                        reminderMinutes = 15,
+                        deleted = false,
+                        contentHash = "h1",
+                        updatedSeq = 1L,
+                        updatedAt = "2026-12-15T14:00:00Z",
+                    ),
+                ),
+                1L,
+            ),
+        )
+        val calEvent = RelayEvent(
+            seq = 1L,
+            eventId = "cal-evt-1",
+            dedupeKey = "cal:k|1",
+            type = RelayEventType.CalendarUpsert,
+            occurredAt = "2026-12-15T12:00:00Z",
+            receivedAt = "2026-12-15T12:00:01Z",
+            payload = RelayEventPayload.CalendarUpsert(
+                calendarKey = "k|1",
+                globalAppointmentId = "k",
+                entryId = null,
+                subject = "Sync",
+                startUtc = "2026-12-15T14:00:00Z",
+                endUtc = "2026-12-15T15:00:00Z",
+                allDay = false,
+                location = null,
+                organizer = null,
+                bodyPreview = null,
+                isRecurring = false,
+                meetingStatus = 1,
+                responseStatus = 3,
+                busyStatus = 2,
+                reminderMinutes = 15,
+            ),
+        )
+
+        val job = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            calCoordinator.runRealtimeSessionOnceForTest()
+        }
+        val jobs = listOf(
+            async(kotlinx.coroutines.Dispatchers.Default) {
+                wsClient.emit(WsClientEvent.Frame(WsServerFrame.Event(calEvent)))
+            },
+            async(kotlinx.coroutines.Dispatchers.Default) {
+                calCoordinator.refreshNow(triggerCalendarSnapshot = true)
+            },
+        )
+        jobs.awaitAll()
+        advanceUntilIdle()
+        assertEquals(1, maxConcurrent.get())
+        job.cancel()
+        calCoordinator.shutdown()
     }
 
     private fun mailEvent(seq: Long, eventId: String, dedupeKey: String) = RelayEvent(
