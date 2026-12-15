@@ -1,0 +1,509 @@
+package dev.j3pf.outlookbridge.calendar
+
+import android.Manifest
+import android.content.ContentResolver
+import android.content.ContentUris
+import android.content.ContentValues
+import android.content.Context
+import android.content.pm.PackageManager
+import android.database.Cursor
+import android.net.Uri
+import android.provider.CalendarContract
+import dev.j3pf.outlookbridge.domain.model.CalendarMapping
+import dev.j3pf.outlookbridge.domain.model.CalendarSnapshot
+import dev.j3pf.outlookbridge.domain.model.CalendarSnapshotItem
+import dev.j3pf.outlookbridge.domain.model.CalendarTarget
+import dev.j3pf.outlookbridge.domain.model.RelayEventPayload
+import dev.j3pf.outlookbridge.domain.ports.CalendarApplyOutcome
+import dev.j3pf.outlookbridge.domain.ports.CalendarDeleteOutcome
+import dev.j3pf.outlookbridge.domain.ports.CalendarDeleteSyncInput
+import dev.j3pf.outlookbridge.domain.ports.CalendarListResult
+import dev.j3pf.outlookbridge.domain.ports.CalendarReconcileOutcome
+import dev.j3pf.outlookbridge.domain.ports.CalendarSyncAdapter
+import dev.j3pf.outlookbridge.domain.ports.CalendarTargetResult
+import dev.j3pf.outlookbridge.domain.ports.CalendarUpsertSyncInput
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+/** CalendarContract adapter; the mapping store keeps provider identity separate from provider APIs. */
+class AndroidCalendarSyncAdapter(
+    private val context: Context,
+    private val mappingStore: CalendarMappingStore,
+) : CalendarSyncAdapter {
+    private val resolver: ContentResolver
+        get() = context.contentResolver
+
+    override suspend fun listWritableCalendars(): CalendarListResult = withContext(Dispatchers.IO) {
+        if (!hasCalendarPermissions()) return@withContext CalendarListResult.PermissionDenied
+        try {
+            CalendarListResult.Success(queryWritableCalendars())
+        } catch (error: SecurityException) {
+            CalendarListResult.Error(error.message ?: "Calendar provider access was denied.")
+        } catch (error: IllegalArgumentException) {
+            CalendarListResult.Error(error.message ?: "Calendar provider rejected the calendar query.")
+        }
+    }
+
+    override suspend fun ensureOrCreateTargetCalendar(preferredCalendarId: Long?): CalendarTargetResult =
+        withContext(Dispatchers.IO) {
+            if (!hasCalendarPermissions()) return@withContext CalendarTargetResult.PermissionDenied
+            val calendars = try {
+                queryWritableCalendars()
+            } catch (error: SecurityException) {
+                return@withContext CalendarTargetResult.Error(error.message ?: "Calendar provider access was denied.")
+            } catch (error: IllegalArgumentException) {
+                return@withContext CalendarTargetResult.Error(error.message ?: "Calendar provider rejected the calendar query.")
+            }
+
+            calendars.firstOrNull { it.isLocalDedicated }?.let {
+                return@withContext CalendarTargetResult.Ready(it)
+            }
+
+            val localCalendar = tryCreateDedicatedCalendar()
+            if (localCalendar != null) return@withContext CalendarTargetResult.Ready(localCalendar)
+
+            val preferred = calendars.firstOrNull { it.calendarId == preferredCalendarId && it.isWritable }
+            if (preferred != null) return@withContext CalendarTargetResult.Ready(preferred)
+            CalendarTargetResult.SelectionRequired(
+                reason = if (calendars.isEmpty()) "No writable calendar is available." else "Select a writable calendar.",
+                available = calendars,
+            )
+        }
+
+    override suspend fun applyCalendarEvent(
+        target: CalendarTarget,
+        input: CalendarUpsertSyncInput,
+    ): CalendarApplyOutcome = withContext(Dispatchers.IO) {
+        applyCalendarEvent(target, input, CalendarFieldMapper.computeUpsertContentHash(input.payload))
+    }
+
+    override suspend fun deleteCalendarEvent(
+        target: CalendarTarget,
+        input: CalendarDeleteSyncInput,
+    ): CalendarDeleteOutcome = withContext(Dispatchers.IO) {
+        if (!hasCalendarPermissions()) return@withContext CalendarDeleteOutcome.PermissionDenied
+        if (!target.isWritable) return@withContext CalendarDeleteOutcome.ProviderError("Selected calendar is not writable.")
+        val mapping = mappingStore.get(input.calendarKey)
+        if (mapping != null && input.seq < mapping.updatedSeq) return@withContext CalendarDeleteOutcome.AlreadyAbsent
+        val writable = try {
+            targetStillWritable(target)
+        } catch (error: SecurityException) {
+            return@withContext CalendarDeleteOutcome.ProviderError(error.message ?: "Calendar provider access was denied.")
+        } catch (error: IllegalArgumentException) {
+            return@withContext CalendarDeleteOutcome.ProviderError(error.message ?: "Calendar provider rejected the query.")
+        }
+        if (!writable) return@withContext CalendarDeleteOutcome.ProviderError("Selected calendar is no longer writable.")
+
+        try {
+            var event = mapping?.androidEventId?.let { queryEventById(it) }
+            val mappedEventIsInAnotherCalendar = event != null && event.calendarId != target.calendarId
+            if (mappedEventIsInAnotherCalendar) event = null
+            if (event == null) {
+                if (!mappedEventIsInAnotherCalendar) mapping?.androidEventId?.let(::deleteReminders)
+                if (mapping != null && !target.syncIdSupported) {
+                    return@withContext CalendarDeleteOutcome.ProviderError("Calendar provider does not support _SYNC_ID.")
+                }
+                event = findEventBySyncId(target.calendarId, input.calendarKey)
+            }
+            val eventId = event?.id
+            if (eventId != null) {
+                deleteReminders(eventId)
+                resolver.delete(ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, eventId), null, null)
+            }
+            val deletedMapping = (mapping ?: emptyMapping(input.calendarKey, input.seq)).copy(
+                androidEventId = eventId ?: mapping?.androidEventId,
+                updatedSeq = input.seq,
+                deleted = true,
+            )
+            mappingStore.save(deletedMapping)
+            if (eventId == null) CalendarDeleteOutcome.AlreadyAbsent else CalendarDeleteOutcome.Deleted
+        } catch (error: SyncIdProviderException) {
+            CalendarDeleteOutcome.ProviderError(error.message ?: "Calendar provider does not support _SYNC_ID.")
+        } catch (error: SecurityException) {
+            CalendarDeleteOutcome.ProviderError(error.message ?: "Calendar provider access was denied.")
+        } catch (error: IllegalArgumentException) {
+            CalendarDeleteOutcome.ProviderError(error.message ?: "Calendar provider rejected the operation.")
+        }
+    }
+
+    override suspend fun reconcileSnapshot(
+        target: CalendarTarget,
+        snapshot: CalendarSnapshot,
+    ): CalendarReconcileOutcome = withContext(Dispatchers.IO) {
+        var upserted = 0
+        var deleted = 0
+        val errors = mutableListOf<String>()
+        snapshot.items.forEach { item ->
+            val existing = mappingStore.get(item.calendarKey)
+            if (existing != null && item.updatedSeq < existing.updatedSeq) return@forEach
+            if (item.deleted) {
+                when (val outcome = deleteCalendarEvent(target, CalendarDeleteSyncInput(item.updatedSeq, item.calendarKey))) {
+                    CalendarDeleteOutcome.Deleted, CalendarDeleteOutcome.AlreadyAbsent -> deleted++
+                    CalendarDeleteOutcome.PermissionDenied -> errors += "Permission denied while deleting ${item.calendarKey}."
+                    is CalendarDeleteOutcome.ProviderError -> errors += outcome.message
+                }
+            } else {
+                val payload = item.toUpsertPayload()
+                when (val outcome = applyCalendarEvent(
+                    target,
+                    CalendarUpsertSyncInput(item.updatedSeq, payload),
+                    item.contentHash,
+                )) {
+                    is CalendarApplyOutcome.Inserted, is CalendarApplyOutcome.Updated, is CalendarApplyOutcome.Unchanged -> upserted++
+                    CalendarApplyOutcome.PermissionDenied -> errors += "Permission denied while applying ${item.calendarKey}."
+                    is CalendarApplyOutcome.ProviderError -> errors += outcome.message
+                }
+            }
+        }
+        CalendarReconcileOutcome(upsertedCount = upserted, deletedCount = deleted, errors = errors)
+    }
+
+    private suspend fun applyCalendarEvent(
+        target: CalendarTarget,
+        input: CalendarUpsertSyncInput,
+        contentHash: String,
+    ): CalendarApplyOutcome {
+        if (!hasCalendarPermissions()) return CalendarApplyOutcome.PermissionDenied
+        if (!target.isWritable) return CalendarApplyOutcome.ProviderError("Selected calendar is not writable.")
+        val values = CalendarFieldMapper.map(input.payload)
+        val existingMapping = mappingStore.get(input.payload.calendarKey)
+        if (existingMapping != null && input.seq < existingMapping.updatedSeq) {
+            return CalendarApplyOutcome.Unchanged(existingMapping.androidEventId ?: 0L)
+        }
+        val writable = try {
+            targetStillWritable(target)
+        } catch (error: SecurityException) {
+            return CalendarApplyOutcome.ProviderError(error.message ?: "Calendar provider access was denied.")
+        } catch (error: IllegalArgumentException) {
+            return CalendarApplyOutcome.ProviderError(error.message ?: "Calendar provider rejected the query.")
+        }
+        if (!writable) return CalendarApplyOutcome.ProviderError("Selected calendar is no longer writable.")
+        if (!target.syncIdSupported && existingMapping?.androidEventId == null) {
+            return CalendarApplyOutcome.ProviderError("Calendar provider does not support _SYNC_ID.", syncIdUnsupported = true)
+        }
+
+        return try {
+            var event = existingMapping?.androidEventId?.let { queryEventById(it) }
+            if (event != null && event.calendarId != target.calendarId) event = null
+            if (event == null) event = findEventBySyncId(target.calendarId, input.payload.calendarKey)
+            if (event == null) {
+                if (!target.syncIdSupported) {
+                    return CalendarApplyOutcome.ProviderError("Calendar provider does not support _SYNC_ID.", syncIdUnsupported = true)
+                }
+                val insertValues = values.toContentValues(target.calendarId).apply {
+                    put(CalendarContract.Events._SYNC_ID, input.payload.calendarKey)
+                }
+                val insertedUri = try {
+                    resolver.insert(CalendarContract.Events.CONTENT_URI, insertValues)
+                } catch (error: SecurityException) {
+                    return CalendarApplyOutcome.ProviderError(
+                        error.message ?: "Calendar provider rejected _SYNC_ID.",
+                        syncIdUnsupported = true,
+                    )
+                } catch (error: IllegalArgumentException) {
+                    return CalendarApplyOutcome.ProviderError(
+                        error.message ?: "Calendar provider rejected _SYNC_ID.",
+                        syncIdUnsupported = true,
+                    )
+                } ?: return CalendarApplyOutcome.ProviderError("Calendar provider did not return an event URI.")
+                val eventId = ContentUris.parseId(insertedUri)
+                replaceReminders(eventId, values.reminderMinutes)
+                mappingStore.save(input.payload.toMapping(eventId, contentHash, input.seq))
+                return CalendarApplyOutcome.Inserted(eventId)
+            }
+
+            val expected = values.toContentValues(target.calendarId)
+            val eventChanged = !expected.matches(event)
+            val remindersChanged = !remindersMatch(event.id, values.reminderMinutes)
+            val contentHashChanged = existingMapping != null && existingMapping.contentHash != contentHash
+            if (!eventChanged && !remindersChanged && !contentHashChanged) {
+                mappingStore.save(input.payload.toMapping(event.id, contentHash, input.seq))
+                return CalendarApplyOutcome.Unchanged(event.id)
+            }
+            if (eventChanged || contentHashChanged) {
+                val count = resolver.update(
+                    ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, event.id),
+                    expected,
+                    null,
+                    null,
+                )
+                if (count == 0) return CalendarApplyOutcome.ProviderError("Calendar event disappeared during update.")
+            }
+            if (remindersChanged) replaceReminders(event.id, values.reminderMinutes)
+            mappingStore.save(input.payload.toMapping(event.id, contentHash, input.seq))
+            CalendarApplyOutcome.Updated(event.id)
+        } catch (error: SyncIdProviderException) {
+            CalendarApplyOutcome.ProviderError(
+                error.message ?: "Calendar provider does not support _SYNC_ID.",
+                syncIdUnsupported = true,
+            )
+        } catch (error: SecurityException) {
+            CalendarApplyOutcome.ProviderError(error.message ?: "Calendar provider access was denied.")
+        } catch (error: IllegalArgumentException) {
+            CalendarApplyOutcome.ProviderError(error.message ?: "Calendar provider rejected the operation.")
+        }
+    }
+
+    private fun queryWritableCalendars(): List<CalendarTarget> {
+        val projection = arrayOf(
+            CalendarContract.Calendars._ID,
+            CalendarContract.Calendars.CALENDAR_DISPLAY_NAME,
+            CalendarContract.Calendars.ACCOUNT_NAME,
+            CalendarContract.Calendars.ACCOUNT_TYPE,
+            CAL_ACCESS_LEVEL_COLUMN,
+        )
+        val calendars = mutableListOf<CalendarTarget>()
+        resolver.query(CalendarContract.Calendars.CONTENT_URI, projection, null, null, null)?.use { cursor ->
+            val idColumn = cursor.getColumnIndexOrThrow(CalendarContract.Calendars._ID)
+            val nameColumn = cursor.getColumnIndexOrThrow(CalendarContract.Calendars.CALENDAR_DISPLAY_NAME)
+            val accountNameColumn = cursor.getColumnIndexOrThrow(CalendarContract.Calendars.ACCOUNT_NAME)
+            val accountTypeColumn = cursor.getColumnIndexOrThrow(CalendarContract.Calendars.ACCOUNT_TYPE)
+            val accessColumn = cursor.getColumnIndexOrThrow(CAL_ACCESS_LEVEL_COLUMN)
+            while (cursor.moveToNext()) {
+                val accountName = cursor.getString(accountNameColumn).orEmpty()
+                val accountType = cursor.getString(accountTypeColumn).orEmpty()
+                val isLocal = accountName == LOCAL_ACCOUNT_NAME && accountType == CalendarContract.ACCOUNT_TYPE_LOCAL
+                val accessLevel = cursor.getInt(accessColumn)
+                if (accessLevel < CalendarContract.Calendars.CAL_ACCESS_CONTRIBUTOR) continue
+                calendars += CalendarTarget(
+                    calendarId = cursor.getLong(idColumn),
+                    displayName = cursor.getString(nameColumn).orEmpty(),
+                    accountName = accountName,
+                    accountType = accountType,
+                    isLocalDedicated = isLocal,
+                    isWritable = true,
+                    syncIdSupported = true,
+                )
+            }
+        } ?: throw IllegalArgumentException("Calendar provider returned no calendar cursor.")
+        return calendars
+    }
+
+    private fun tryCreateDedicatedCalendar(): CalendarTarget? {
+        val values = ContentValues().apply {
+            put(CalendarContract.Calendars.ACCOUNT_NAME, LOCAL_ACCOUNT_NAME)
+            put(CalendarContract.Calendars.ACCOUNT_TYPE, CalendarContract.ACCOUNT_TYPE_LOCAL)
+            put(CalendarContract.Calendars.NAME, LOCAL_CALENDAR_NAME)
+            put(CalendarContract.Calendars.CALENDAR_DISPLAY_NAME, LOCAL_CALENDAR_NAME)
+            put(CalendarContract.Calendars.OWNER_ACCOUNT, LOCAL_ACCOUNT_NAME)
+            put("calendar_color", DEFAULT_CALENDAR_COLOR)
+            put(CalendarContract.Calendars.VISIBLE, 1)
+            put(CalendarContract.Calendars.SYNC_EVENTS, 1)
+            put(CAL_ACCESS_LEVEL_COLUMN, CalendarContract.Calendars.CAL_ACCESS_OWNER)
+        }
+        return try {
+            val uri = resolver.insert(CalendarContract.Calendars.CONTENT_URI, values) ?: return null
+            val id = ContentUris.parseId(uri)
+            CalendarTarget(
+                calendarId = id,
+                displayName = LOCAL_CALENDAR_NAME,
+                accountName = LOCAL_ACCOUNT_NAME,
+                accountType = CalendarContract.ACCOUNT_TYPE_LOCAL,
+                isLocalDedicated = true,
+                isWritable = true,
+            )
+        } catch (_: SecurityException) {
+            null
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+    }
+
+    private fun targetStillWritable(target: CalendarTarget): Boolean {
+        val projection = arrayOf(CalendarContract.Calendars._ID, CAL_ACCESS_LEVEL_COLUMN)
+        return resolver.query(
+            CalendarContract.Calendars.CONTENT_URI,
+            projection,
+            "${CalendarContract.Calendars._ID} = ?",
+            arrayOf(target.calendarId.toString()),
+            null,
+        )?.use { cursor ->
+            if (!cursor.moveToFirst()) return false
+            return cursor.getInt(cursor.getColumnIndexOrThrow(CAL_ACCESS_LEVEL_COLUMN)) >=
+                CalendarContract.Calendars.CAL_ACCESS_CONTRIBUTOR
+        } ?: throw IllegalArgumentException("Calendar provider returned no calendar cursor.")
+    }
+
+    private fun queryEventById(eventId: Long): ProviderEvent? = querySingleEvent(
+        ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, eventId),
+        null,
+        null,
+    )
+
+    private fun findEventBySyncId(calendarId: Long, calendarKey: String): ProviderEvent? = try {
+        querySingleEvent(
+            CalendarContract.Events.CONTENT_URI,
+            "${CalendarContract.Events.CALENDAR_ID} = ? AND ${CalendarContract.Events._SYNC_ID} = ?",
+            arrayOf(calendarId.toString(), calendarKey),
+        )
+    } catch (error: SecurityException) {
+        throw SyncIdProviderException(error.message ?: "Calendar provider rejected _SYNC_ID query.")
+    } catch (error: IllegalArgumentException) {
+        throw SyncIdProviderException(error.message ?: "Calendar provider rejected _SYNC_ID query.")
+    }
+
+    private fun querySingleEvent(uri: Uri, selection: String?, selectionArgs: Array<String>?): ProviderEvent? {
+        resolver.query(uri, EVENT_PROJECTION, selection, selectionArgs, null)?.use { cursor ->
+            if (!cursor.moveToFirst()) return null
+            return ProviderEvent.read(cursor)
+        } ?: throw IllegalArgumentException("Calendar provider returned no event cursor.")
+    }
+
+    private fun replaceReminders(eventId: Long, reminderMinutes: Int) {
+        resolver.delete(
+            CalendarContract.Reminders.CONTENT_URI,
+            "${CalendarContract.Reminders.EVENT_ID} = ?",
+            arrayOf(eventId.toString()),
+        )
+        if (reminderMinutes > 0) {
+            val reminder = ContentValues().apply {
+                put(CalendarContract.Reminders.EVENT_ID, eventId)
+                put(CalendarContract.Reminders.MINUTES, reminderMinutes)
+                put(CalendarContract.Reminders.METHOD, CalendarContract.Reminders.METHOD_ALERT)
+            }
+            resolver.insert(CalendarContract.Reminders.CONTENT_URI, reminder)
+                ?: throw IllegalArgumentException("Calendar provider did not create the reminder.")
+        }
+    }
+
+    private fun remindersMatch(eventId: Long, reminderMinutes: Int): Boolean {
+        val found = mutableListOf<Pair<Int, Int>>()
+        resolver.query(
+            CalendarContract.Reminders.CONTENT_URI,
+            arrayOf(CalendarContract.Reminders.MINUTES, CalendarContract.Reminders.METHOD),
+            "${CalendarContract.Reminders.EVENT_ID} = ?",
+            arrayOf(eventId.toString()),
+            null,
+        )?.use { cursor ->
+            val minutesColumn = cursor.getColumnIndexOrThrow(CalendarContract.Reminders.MINUTES)
+            val methodColumn = cursor.getColumnIndexOrThrow(CalendarContract.Reminders.METHOD)
+            while (cursor.moveToNext()) found += cursor.getInt(minutesColumn) to cursor.getInt(methodColumn)
+        } ?: throw IllegalArgumentException("Calendar provider returned no reminder cursor.")
+        val expected = if (reminderMinutes > 0) {
+            listOf(reminderMinutes to CalendarContract.Reminders.METHOD_ALERT)
+        } else {
+            emptyList()
+        }
+        return found == expected
+    }
+
+    private fun deleteReminders(eventId: Long) {
+        resolver.delete(
+            CalendarContract.Reminders.CONTENT_URI,
+            "${CalendarContract.Reminders.EVENT_ID} = ?",
+            arrayOf(eventId.toString()),
+        )
+    }
+
+    private fun hasCalendarPermissions(): Boolean =
+        context.checkSelfPermission(Manifest.permission.READ_CALENDAR) == PackageManager.PERMISSION_GRANTED &&
+            context.checkSelfPermission(Manifest.permission.WRITE_CALENDAR) == PackageManager.PERMISSION_GRANTED
+
+    private fun RelayEventPayload.CalendarUpsert.toMapping(
+        androidEventId: Long,
+        contentHash: String,
+        seq: Long,
+    ) = CalendarMapping(
+        calendarKey = calendarKey,
+        androidEventId = androidEventId,
+        contentHash = contentHash,
+        updatedSeq = seq,
+        deleted = false,
+        subject = subject,
+        startUtc = startUtc,
+        endUtc = endUtc,
+        allDay = allDay,
+        location = location,
+        organizer = organizer,
+        bodyPreview = bodyPreview,
+        isRecurring = isRecurring,
+        busyStatusRaw = busyStatus,
+        meetingStatusRaw = meetingStatus,
+        responseStatusRaw = responseStatus,
+        reminderMinutes = reminderMinutes,
+    )
+
+    private fun CalendarSnapshotItem.toUpsertPayload() = RelayEventPayload.CalendarUpsert(
+        calendarKey = calendarKey,
+        globalAppointmentId = globalAppointmentId,
+        entryId = entryId,
+        subject = subject,
+        startUtc = startUtc,
+        endUtc = endUtc,
+        allDay = allDay,
+        location = location,
+        organizer = organizer,
+        bodyPreview = bodyPreview,
+        isRecurring = isRecurring,
+        meetingStatus = meetingStatus,
+        responseStatus = responseStatus,
+        busyStatus = busyStatus,
+        reminderMinutes = reminderMinutes,
+    )
+
+    private fun emptyMapping(calendarKey: String, seq: Long) = CalendarMapping(
+        calendarKey = calendarKey,
+        androidEventId = null,
+        contentHash = "",
+        updatedSeq = seq,
+        deleted = true,
+    )
+
+    private fun ContentValues.matches(event: ProviderEvent): Boolean {
+        valueSet().forEach { (column, expected) ->
+            val actual = event.values[column]
+            if (expected == null) {
+                if (actual != null) return false
+            } else if (expected.toString() != actual?.toString()) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private data class ProviderEvent(val id: Long, val calendarId: Long, val values: Map<String, Any?>) {
+        companion object {
+            fun read(cursor: Cursor): ProviderEvent {
+                val values = EVENT_PROJECTION.associateWith { column ->
+                    val index = cursor.getColumnIndexOrThrow(column)
+                    when (cursor.getType(index)) {
+                        Cursor.FIELD_TYPE_NULL -> null
+                        Cursor.FIELD_TYPE_INTEGER -> cursor.getLong(index)
+                        Cursor.FIELD_TYPE_FLOAT -> cursor.getDouble(index)
+                        else -> cursor.getString(index)
+                    }
+                }
+                return ProviderEvent(
+                    id = cursor.getLong(cursor.getColumnIndexOrThrow(CalendarContract.Events._ID)),
+                    calendarId = cursor.getLong(cursor.getColumnIndexOrThrow(CalendarContract.Events.CALENDAR_ID)),
+                    values = values,
+                )
+            }
+        }
+    }
+
+    private class SyncIdProviderException(message: String) : RuntimeException(message)
+
+    private companion object {
+        const val LOCAL_ACCOUNT_NAME = "OutlookBridgeLocal"
+        const val LOCAL_CALENDAR_NAME = "Outlook Bridge"
+        const val DEFAULT_CALENDAR_COLOR = 0xFF607D8B.toInt()
+        const val CAL_ACCESS_LEVEL_COLUMN = "calendar_access_level"
+        val EVENT_PROJECTION = arrayOf(
+            CalendarContract.Events._ID,
+            CalendarContract.Events.CALENDAR_ID,
+            CalendarContract.Events.DTSTART,
+            CalendarContract.Events.DTEND,
+            CalendarContract.Events.EVENT_TIMEZONE,
+            CalendarContract.Events.ALL_DAY,
+            CalendarContract.Events.TITLE,
+            CalendarContract.Events.EVENT_LOCATION,
+            CalendarContract.Events.ORGANIZER,
+            CalendarContract.Events.DESCRIPTION,
+            CalendarContract.Events.AVAILABILITY,
+            CalendarContract.Events.STATUS,
+            CalendarContract.Events.HAS_ALARM,
+            CalendarContract.Events.RRULE,
+        )
+    }
+}
