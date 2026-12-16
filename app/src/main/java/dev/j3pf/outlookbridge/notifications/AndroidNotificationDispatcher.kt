@@ -16,6 +16,7 @@ import dev.j3pf.outlookbridge.R
 import dev.j3pf.outlookbridge.domain.model.NotificationOutboxEntry
 import dev.j3pf.outlookbridge.domain.ports.NotificationDispatcher
 import dev.j3pf.outlookbridge.domain.rules.DeterministicNotificationId
+import dev.j3pf.outlookbridge.domain.rules.NotificationIdGenerator
 import dev.j3pf.outlookbridge.i18n.AppLocale
 import dev.j3pf.outlookbridge.i18n.localizedFor
 
@@ -33,6 +34,12 @@ class AndroidNotificationDispatcher(
     override fun postMailNotification(
         entry: NotificationOutboxEntry,
         hidePreviewOnLockScreen: Boolean,
+    ): Boolean = postMailNotification(entry, hidePreviewOnLockScreen, mailKey = null)
+
+    override fun postMailNotification(
+        entry: NotificationOutboxEntry,
+        hidePreviewOnLockScreen: Boolean,
+        mailKey: String?,
     ): Boolean {
         if (!canPostNotifications()) return false
         ensureChannels()
@@ -52,7 +59,7 @@ class AndroidNotificationDispatcher(
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .setAutoCancel(true)
             .setOnlyAlertOnce(true)
-            .setContentIntent(mailContentIntent(entry))
+            .setContentIntent(mailContentIntent(entry, mailKey))
 
         if (hidePreviewOnLockScreen) {
             val publicVersion = NotificationCompat.Builder(appContext, NotificationChannels.MAIL_ALERTS)
@@ -70,6 +77,16 @@ class AndroidNotificationDispatcher(
         }
 
         return notifySafely(entry.notificationId, builder.build())
+    }
+
+    override fun cancelMailNotifications(mailKey: String, notificationIds: List<Int>) {
+        val ids = (notificationIds + NotificationIdGenerator.forMailKey(mailKey)).toSet()
+        try {
+            val manager = NotificationManagerCompat.from(appContext)
+            ids.forEach(manager::cancel)
+        } catch (_: SecurityException) {
+            Unit
+        }
     }
 
     override fun postCalendarSyncSummary(
@@ -150,12 +167,13 @@ class AndroidNotificationDispatcher(
         }
     }
 
-    private fun mailContentIntent(entry: NotificationOutboxEntry): PendingIntent =
+    private fun mailContentIntent(entry: NotificationOutboxEntry, mailKey: String?): PendingIntent =
         PendingIntent.getActivity(
             appContext,
             entry.notificationId,
             Intent(appContext, MainActivity::class.java)
                 .putExtra(EXTRA_MAIL_EVENT_ID, entry.eventId)
+                .apply { mailKey?.let { putExtra(EXTRA_MAIL_KEY, it) } }
                 .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
@@ -217,6 +235,7 @@ class AndroidNotificationDispatcher(
 
     companion object {
         const val EXTRA_MAIL_EVENT_ID = "extra_mail_event_id"
+        const val EXTRA_MAIL_KEY = "extra_mail_key"
         const val EXTRA_INITIAL_TAB = "extra_initial_tab"
         const val ACTION_STOP_RELAY_SERVICE = "dev.j3pf.outlookbridge.action.STOP_RELAY_SERVICE"
         const val SERVICE_NOTIFICATION_ID = DeterministicNotificationId.SERVICE_NOTIFICATION_ID

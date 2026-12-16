@@ -20,6 +20,8 @@ import dev.j3pf.outlookbridge.domain.model.CalendarTarget
 import dev.j3pf.outlookbridge.domain.model.ConnectionState
 import dev.j3pf.outlookbridge.domain.model.EventsPage
 import dev.j3pf.outlookbridge.domain.model.HealthStatus
+import dev.j3pf.outlookbridge.domain.model.MailSnapshotPage
+import dev.j3pf.outlookbridge.domain.model.MarkReadResult
 import dev.j3pf.outlookbridge.domain.model.NotificationOutboxEntry
 import dev.j3pf.outlookbridge.domain.model.RelayEvent
 import dev.j3pf.outlookbridge.domain.model.RelayEventPayload
@@ -41,6 +43,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -123,14 +127,148 @@ class SyncCoordinatorTest {
             settingsStore = settingsStore,
             nowIsoProvider = { "2026-12-15T12:30:00.000Z" },
             scope = coordinatorScope,
+            markReadRetryScheduler = { markReadRetrySchedules++ },
         )
     }
 
+    private var markReadRetrySchedules = 0
+
     @After
     fun tearDown() {
-        coordinator.shutdown()
-        coordinatorScope.cancel()
+        runBlocking {
+            coordinator.shutdownAndJoin()
+            coordinatorScope.cancel()
+            coordinatorScope.coroutineContext[Job]?.join()
+        }
         db.close()
+    }
+
+    @Test
+    fun `refresh paginates full mail snapshot and never downloads attachment blobs`() = runTest {
+        localEventStore.upsertMailSnapshot(listOf(mailItem("deleted-key", updatedSeq = 1L)))
+        val received = mailEvent(1, "received", "received-key").copy(
+            payload = (mailEvent(1, "received", "received-key").payload as RelayEventPayload.MailReceived)
+                .copy(mailKey = "received-key", updatedSeq = 1L),
+        )
+        val silentUpsert = RelayEvent(
+            seq = 2,
+            eventId = "upsert",
+            dedupeKey = "upsert-key",
+            type = RelayEventType.MailUpsert,
+            occurredAt = "2026-12-15T12:00:00Z",
+            receivedAt = "2026-12-15T12:00:01Z",
+            payload = RelayEventPayload.MailUpsert(
+                mailKey = "silent-key",
+                subject = "Backfilled silently",
+                receivedTime = "2026-12-15T11:00:00Z",
+                unread = true,
+                isNew = false,
+                notify = false,
+                updatedSeq = 2L,
+            ),
+        )
+        val deleted = RelayEvent(
+            seq = 3,
+            eventId = "delete",
+            dedupeKey = "delete-key",
+            type = RelayEventType.MailDelete,
+            occurredAt = "2026-12-15T12:01:00Z",
+            receivedAt = "2026-12-15T12:01:01Z",
+            payload = RelayEventPayload.MailDelete(mailKey = "deleted-key"),
+        )
+        apiClient.pagesBySinceSeq[0L] = RelayCallResult.Success(
+            EventsPage(listOf(received, silentUpsert, deleted), false, 3L),
+        )
+        val firstPage = (0 until 500).map { index ->
+            mailItem("snapshot-$index", updatedSeq = index + 1L).copy(
+                receivedTime = "2026-12-15T12:${(index % 60).toString().padStart(2, '0')}:00Z",
+                attachments = listOf(
+                    dev.j3pf.outlookbridge.domain.model.MailAttachment(
+                        "attachment-$index", "file.pdf", "application/pdf", cached = true, blobId = "blob-$index",
+                    ),
+                ),
+            )
+        }
+        apiClient.mailSnapshotPages[null to null] = RelayCallResult.Success(MailSnapshotPage(firstPage, 500L))
+        apiClient.mailSnapshotPages[firstPage.last().receivedTime to firstPage.last().updatedSeq] =
+            RelayCallResult.Success(MailSnapshotPage(listOf(mailItem("snapshot-last", 501L)), 501L))
+
+        val result = coordinator.refreshNow(triggerCalendarSnapshot = false)
+
+        assertTrue(result is SyncCycleResult.Success)
+        assertEquals(2, apiClient.requestedMailCursors.size)
+        assertEquals(listOf(500, 500), apiClient.requestedMailLimits)
+        assertEquals(listOf(false, false), apiClient.requestedMailIncludeDeleted)
+        assertEquals(null to null, apiClient.requestedMailCursors[0])
+        assertEquals(firstPage.last().receivedTime to firstPage.last().updatedSeq, apiClient.requestedMailCursors[1])
+        assertEquals(0, apiClient.blobDownloads)
+        assertEquals(3L, localEventStore.getLastSeq())
+        assertEquals(1, notificationDispatcher.postedMailNotifications.size)
+        assertEquals("received", notificationDispatcher.postedMailNotifications.single().eventId)
+        assertFalse(localEventStore.observeMailByKey("silent-key").first()!!.isNew)
+        assertEquals("Backfilled silently", localEventStore.observeMailByKey("silent-key").first()!!.subject)
+        assertTrue(localEventStore.observeMailByKey("deleted-key").first()!!.deleted)
+        assertTrue(localEventStore.observeRecentMail(600).first().none { it.mailKey == "deleted-key" })
+        assertEquals(503, localEventStore.observeRecentMail(600).first().size)
+    }
+
+    @Test
+    fun `mark read updates Room cancels notification and posts immediately`() = runTest {
+        val initial = mailEvent(1, "read-event", "read-dedupe").copy(
+            payload = (mailEvent(1, "read-event", "read-dedupe").payload as RelayEventPayload.MailReceived)
+                .copy(mailKey = "read-mail", updatedSeq = 1L),
+        )
+        localEventStore.applyEventsAtomically(listOf(initial), advanceCursor = true)
+        apiClient.markReadResult = RelayCallResult.Success(
+            MarkReadResult(true, "read-mail", unread = false, isNew = false, commandId = "cmd", updatedSeq = 4L),
+        )
+
+        val result = coordinator.markMailAsRead("read-mail")
+
+        assertTrue(result is RelayCallResult.Success<*>)
+        assertFalse(localEventStore.observeMailByKey("read-mail").first()!!.unread)
+        assertFalse(localEventStore.observeMailByKey("read-mail").first()!!.isNew)
+        assertEquals(listOf("read-mail"), notificationDispatcher.cancelledMailKeys)
+        assertEquals(listOf("read-mail" to true), apiClient.markReadRequests)
+        assertTrue(localEventStore.getPendingMarkReadActions().isEmpty())
+        assertEquals(4L, localEventStore.observeMailByKey("read-mail").first()!!.updatedSeq)
+    }
+
+    @Test
+    fun `offline mark read keeps optimistic state and schedules WorkManager retry`() = runTest {
+        val initial = mailEvent(1, "offline-read", "offline-read-dedupe").copy(
+            payload = (mailEvent(1, "offline-read", "offline-read-dedupe").payload as RelayEventPayload.MailReceived)
+                .copy(mailKey = "offline-mail", updatedSeq = 1L),
+        )
+        localEventStore.applyEventsAtomically(listOf(initial), advanceCursor = true)
+        apiClient.markReadResult = RelayCallResult.Failure(RelayError.NetworkFailure("offline"))
+
+        val result = coordinator.markMailAsRead("offline-mail")
+
+        assertTrue(result is RelayCallResult.Failure)
+        assertFalse(localEventStore.observeMailByKey("offline-mail").first()!!.unread)
+        assertTrue(localEventStore.getPendingMarkReadActions().any { it.mailKey == "offline-mail" })
+        assertEquals(1, markReadRetrySchedules)
+    }
+
+    @Test
+    fun `refresh flushes pending mark read actions and reconciles success`() = runTest {
+        val initial = mailEvent(1, "pending-read", "pending-read-key").copy(
+            payload = (mailEvent(1, "pending-read", "pending-read-key").payload as RelayEventPayload.MailReceived)
+                .copy(mailKey = "pending-read-mail", updatedSeq = 1L),
+        )
+        localEventStore.applyEventsAtomically(listOf(initial), advanceCursor = true)
+        localEventStore.markMailReadOptimistic("pending-read-mail")
+        apiClient.markReadResult = RelayCallResult.Success(
+            MarkReadResult(true, "pending-read-mail", false, false, "command", 7L),
+        )
+
+        val result = coordinator.refreshNow(triggerCalendarSnapshot = false)
+
+        assertTrue(result is SyncCycleResult.Success)
+        assertEquals(listOf("pending-read-mail" to true), apiClient.markReadRequests)
+        assertTrue(localEventStore.getPendingMarkReadActions().isEmpty())
+        assertEquals(7L, localEventStore.observeMailByKey("pending-read-mail").first()!!.updatedSeq)
     }
 
     @Test
@@ -594,6 +732,28 @@ class SyncCoordinatorTest {
         assertEquals(0, notificationDispatcher.relayStatusUpdates.size)
     }
 
+    private fun mailItem(mailKey: String, updatedSeq: Long) = dev.j3pf.outlookbridge.domain.model.MailItem(
+        mailKey = mailKey,
+        entryId = mailKey,
+        conversationId = null,
+        folderName = "Inbox",
+        subject = mailKey,
+        senderName = "Sender",
+        senderEmailAddress = null,
+        receivedTime = "2026-12-15T12:00:00Z",
+        unread = true,
+        isNew = false,
+        importance = 1,
+        attachmentsCount = 0,
+        attachments = emptyList(),
+        body = null,
+        bodyPreview = null,
+        deleted = false,
+        contentHash = "hash-$mailKey",
+        updatedSeq = updatedSeq,
+        updatedAt = "2026-12-15T12:00:01Z",
+    )
+
     private fun mailEvent(seq: Long, eventId: String, dedupeKey: String) = RelayEvent(
         seq = seq,
         eventId = eventId,
@@ -619,7 +779,15 @@ class SyncCoordinatorTest {
 
     private class FakeRelayApiClient : RelayApiClient {
         val requestedSinceSeqs = mutableListOf<Long>()
+        val requestedMailCursors = mutableListOf<Pair<String?, Long?>>()
+        val requestedMailLimits = mutableListOf<Int>()
+        val requestedMailIncludeDeleted = mutableListOf<Boolean>()
+        val mailSnapshotPages = mutableMapOf<Pair<String?, Long?>, RelayCallResult<MailSnapshotPage>>()
+        var blobDownloads = 0
         val postedAcks = mutableListOf<Long>()
+        val markReadRequests = mutableListOf<Pair<String, Boolean>>()
+        var markReadResult: RelayCallResult<MarkReadResult> =
+            RelayCallResult.Success(MarkReadResult(true, "", false, false, "command", 0L))
         val pagesBySinceSeq = mutableMapOf<Long, RelayCallResult<EventsPage>>()
         var calendarSnapshotResult: RelayCallResult<CalendarSnapshot> =
             RelayCallResult.Success(CalendarSnapshot(emptyList(), 0L))
@@ -635,6 +803,41 @@ class SyncCoordinatorTest {
 
         override suspend fun fetchCalendarSnapshot(baseUrl: String, token: String, includeDeleted: Boolean): RelayCallResult<CalendarSnapshot> =
             calendarSnapshotResult
+
+        override suspend fun markMailRead(
+            baseUrl: String,
+            token: String,
+            mailKey: String,
+            read: Boolean,
+        ): RelayCallResult<MarkReadResult> {
+            markReadRequests += mailKey to read
+            return markReadResult
+        }
+
+        override suspend fun fetchMails(
+            baseUrl: String,
+            token: String,
+            includeDeleted: Boolean,
+            limit: Int,
+            before: String?,
+            beforeSeq: Long?,
+        ): RelayCallResult<MailSnapshotPage> {
+            requestedMailCursors += before to beforeSeq
+            requestedMailLimits += limit
+            requestedMailIncludeDeleted += includeDeleted
+            return mailSnapshotPages[before to beforeSeq]
+                ?: RelayCallResult.Success(MailSnapshotPage(emptyList(), 0L))
+        }
+
+        override suspend fun downloadBlob(
+            baseUrl: String,
+            token: String,
+            blobId: String,
+            destinationFile: java.io.File,
+        ): RelayCallResult<dev.j3pf.outlookbridge.domain.model.DownloadedBlob> {
+            blobDownloads++
+            return RelayCallResult.Failure(RelayError.NetworkFailure("Unexpected blob download"))
+        }
 
         override suspend fun postAck(baseUrl: String, token: String, deviceId: String, lastAckSeq: Long): RelayCallResult<AckReceipt> {
             postedAcks += lastAckSeq
@@ -679,12 +882,16 @@ class SyncCoordinatorTest {
     private class FakeNotificationDispatcher : NotificationDispatcher {
         val postedMailNotifications = mutableListOf<NotificationOutboxEntry>()
         val relayStatusUpdates = mutableListOf<String>()
+        val cancelledMailKeys = mutableListOf<String>()
         val failureAlerts = mutableListOf<Pair<Int, String?>>()
         var dismissedFailureAlerts = 0
         override fun ensureChannels() = Unit
         override fun postMailNotification(entry: NotificationOutboxEntry, hidePreviewOnLockScreen: Boolean): Boolean {
             postedMailNotifications += entry
             return true
+        }
+        override fun cancelMailNotifications(mailKey: String, notificationIds: List<Int>) {
+            cancelledMailKeys += mailKey
         }
         override fun postCalendarSyncSummary(updatedCount: Int, deletedCount: Int, errorMessage: String?) = Unit
         override fun updateRelayStatusNotification(statusText: String) {

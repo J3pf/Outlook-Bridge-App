@@ -9,6 +9,7 @@ import kotlinx.coroutines.sync.withLock
 class NotificationOutboxProcessor(
     private val localEventStore: LocalEventStore,
     private val notificationDispatcher: NotificationDispatcher,
+    private val mailKeyLookup: suspend (String) -> String? = { null },
 ) {
     private val processMutex = Mutex()
 
@@ -20,7 +21,8 @@ class NotificationOutboxProcessor(
         var postedCount = 0
         for (entry in pending) {
             if (entry.status != NotificationOutboxStatus.PENDING) continue
-            if (notificationDispatcher.postMailNotification(entry, hidePreviewOnLockScreen)) {
+            val mailKey = mailKeyLookup(entry.eventId)
+            if (notificationDispatcher.postMailNotification(entry, hidePreviewOnLockScreen, mailKey)) {
                 localEventStore.markNotificationPosted(entry.eventId)
                 postedCount++
             }

@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.room.Room
 import dev.j3pf.outlookbridge.calendar.AndroidCalendarSyncAdapter
 import dev.j3pf.outlookbridge.i18n.AppLocale
+import dev.j3pf.outlookbridge.data.local.AttachmentCacheStore
 import dev.j3pf.outlookbridge.data.local.RoomLocalEventStore
 import dev.j3pf.outlookbridge.data.local.db.OutlookBridgeDatabase
 import dev.j3pf.outlookbridge.data.local.db.RoomCalendarMappingRepository
@@ -13,6 +14,7 @@ import dev.j3pf.outlookbridge.data.network.OkHttpRelayApiClient
 import dev.j3pf.outlookbridge.data.network.OkHttpRelayWebSocketClient
 import dev.j3pf.outlookbridge.notifications.AndroidNotificationDispatcher
 import dev.j3pf.outlookbridge.notifications.NotificationOutboxProcessor
+import dev.j3pf.outlookbridge.sync.AttachmentDownloadManager
 import dev.j3pf.outlookbridge.sync.RoomCalendarMappingStore
 import dev.j3pf.outlookbridge.sync.SyncCoordinator
 import kotlinx.coroutines.CoroutineScope
@@ -101,7 +103,24 @@ class AppContainer(context: Context) {
     }
 
     val outboxProcessor: NotificationOutboxProcessor by lazy {
-        NotificationOutboxProcessor(localEventStore, notificationDispatcher)
+        NotificationOutboxProcessor(localEventStore, notificationDispatcher) { eventId ->
+            database.notificationOutboxDao().getByEventId(eventId)?.mailKey?.takeIf(String::isNotBlank)
+        }
+    }
+
+    val attachmentCacheStore: AttachmentCacheStore by lazy {
+        AttachmentCacheStore(appContext)
+    }
+
+    val attachmentDownloadManager: AttachmentDownloadManager by lazy {
+        AttachmentDownloadManager(
+            apiClient = apiClient,
+            tokenStore = tokenStore,
+            settingsStore = settingsStore,
+            localEventStore = localEventStore,
+            attachmentCacheStore = attachmentCacheStore,
+            temporaryDirectory = appContext.cacheDir,
+        )
     }
 
     val syncCoordinator: SyncCoordinator by lazy {
@@ -114,6 +133,7 @@ class AppContainer(context: Context) {
             outboxProcessor = outboxProcessor,
             tokenStore = tokenStore,
             settingsStore = settingsStore,
+            attachmentDownloadManager = attachmentDownloadManager,
             localizedContext = appContext,
         )
     }

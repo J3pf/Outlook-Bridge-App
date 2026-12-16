@@ -11,6 +11,7 @@ import dev.j3pf.outlookbridge.domain.model.NotificationOutboxEntry
 import dev.j3pf.outlookbridge.domain.model.NotificationOutboxStatus
 import dev.j3pf.outlookbridge.domain.ports.NotificationDispatcher
 import dev.j3pf.outlookbridge.domain.rules.DeterministicNotificationId
+import dev.j3pf.outlookbridge.domain.rules.NotificationIdGenerator
 import dev.j3pf.outlookbridge.MainActivity
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -135,6 +136,40 @@ class AndroidNotificationDispatcherTest {
         assertEquals("tap-event", tapIntent.getStringExtra(AndroidNotificationDispatcher.EXTRA_MAIL_EVENT_ID))
         assertEquals(DeterministicNotificationId.fromEventId(entry.eventId), entry.notificationId)
         assertNotNull(shadowOf(context.getSystemService(NotificationManager::class.java)).getNotification(DeterministicNotificationId.fromEventId(entry.eventId)))
+    }
+
+    @Test
+    fun `outbox notification tap carries mail key and preserves event id`() = kotlinx.coroutines.test.runTest {
+        val entry = mailEntry("event-compat")
+        val store = FakeLocalEventStore(listOf(entry))
+        val dispatcher = AndroidNotificationDispatcher(context)
+        val processor = NotificationOutboxProcessor(
+            store,
+            dispatcher,
+            mailKeyLookup = { eventId -> if (eventId == entry.eventId) "entry:mail-1" else null },
+        )
+
+        assertEquals(1, processor.processPending(hidePreviewOnLockScreen = false))
+        val notification = shadowOf(context.getSystemService(NotificationManager::class.java))
+            .getNotification(entry.notificationId)
+        val tapIntent = shadowOf(notification.contentIntent).savedIntent
+        assertEquals("event-compat", tapIntent.getStringExtra(AndroidNotificationDispatcher.EXTRA_MAIL_EVENT_ID))
+        assertEquals("entry:mail-1", tapIntent.getStringExtra(AndroidNotificationDispatcher.EXTRA_MAIL_KEY))
+    }
+
+    @Test
+    fun `canceling by mail key and notification ids dismisses active mail notifications`() {
+        val dispatcher = AndroidNotificationDispatcher(context)
+        val mailKey = "entry:mail-cancel"
+        val entry = mailEntry("event-cancel").copy(notificationId = NotificationIdGenerator.forMailKey(mailKey))
+        assertTrue(dispatcher.postMailNotification(entry, hidePreviewOnLockScreen = false, mailKey = mailKey))
+        assertNotNull(shadowOf(context.getSystemService(NotificationManager::class.java)).getNotification(entry.notificationId))
+
+        dispatcher.cancelMailNotifications(mailKey = mailKey, notificationIds = listOf(entry.notificationId, 12345))
+
+        val manager = shadowOf(context.getSystemService(NotificationManager::class.java))
+        assertNull(manager.getNotification(entry.notificationId))
+        assertNull(manager.getNotification(12345))
     }
 
     @Test

@@ -34,6 +34,7 @@ sealed interface RelayError {
     data class InsecureTransport(override val message: String) : RelayError
     data class NetworkFailure(override val message: String) : RelayError
     data class MalformedPayload(override val message: String) : RelayError
+    data class UnsupportedOperation(override val message: String) : RelayError
 }
 
 sealed interface RelayCallResult<out T> {
@@ -109,7 +110,7 @@ interface RelayApiClient {
 }
 
 private fun <T> unsupportedMailOperation(): RelayCallResult<T> =
-    RelayCallResult.Failure(RelayError.NetworkFailure("This Relay API client does not support mail operations."))
+    RelayCallResult.Failure(RelayError.UnsupportedOperation("This Relay API client does not support mail operations."))
 
 interface RelayWebSocketClient {
     fun connect(baseUrl: String, token: String): Flow<WsClientEvent>
@@ -274,6 +275,14 @@ interface NotificationDispatcher {
         entry: NotificationOutboxEntry,
         hidePreviewOnLockScreen: Boolean,
     ): Boolean
+
+    fun postMailNotification(
+        entry: NotificationOutboxEntry,
+        hidePreviewOnLockScreen: Boolean,
+        mailKey: String?,
+    ): Boolean = postMailNotification(entry, hidePreviewOnLockScreen)
+
+    fun cancelMailNotifications(mailKey: String, notificationIds: List<Int> = emptyList()) = Unit
 
     fun postCalendarSyncSummary(
         updatedCount: Int,

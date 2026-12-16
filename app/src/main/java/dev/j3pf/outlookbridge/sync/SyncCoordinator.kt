@@ -7,6 +7,7 @@ import dev.j3pf.outlookbridge.domain.model.CalendarTarget
 import dev.j3pf.outlookbridge.domain.model.ConnectionState
 import dev.j3pf.outlookbridge.domain.model.EventsPage
 import dev.j3pf.outlookbridge.domain.model.HealthStatus
+import dev.j3pf.outlookbridge.domain.model.MailItem
 import dev.j3pf.outlookbridge.domain.model.SyncDiagnostics
 import dev.j3pf.outlookbridge.domain.model.WsServerFrame
 import dev.j3pf.outlookbridge.domain.ports.CalendarApplyOutcome
@@ -26,14 +27,17 @@ import dev.j3pf.outlookbridge.domain.ports.TokenStore
 import dev.j3pf.outlookbridge.domain.ports.WsClientEvent
 import dev.j3pf.outlookbridge.domain.rules.BackoffPolicy
 import dev.j3pf.outlookbridge.domain.rules.CursorPaginationRules
+import dev.j3pf.outlookbridge.domain.rules.MailSnapshotPaginationRules
 import dev.j3pf.outlookbridge.i18n.localizedFor
 import dev.j3pf.outlookbridge.notifications.NotificationOutboxProcessor
+import dev.j3pf.outlookbridge.domain.model.MarkReadResult
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -42,7 +46,9 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicBoolean
@@ -70,6 +76,10 @@ class SyncCoordinator(
         withTimeoutOrNull(delayMs) { signal.await() }
     },
     private val localizedContext: Context? = null,
+    private val attachmentDownloadManager: AttachmentDownloadManager? = null,
+    private val markReadRetryScheduler: (() -> Unit)? = localizedContext?.let { context ->
+        { MarkReadWorker.enqueue(context) }
+    },
 ) {
     private val refreshMutex = Mutex()
     private val calendarMutex = Mutex()
@@ -226,6 +236,7 @@ class SyncCoordinator(
 
     fun stopRealtimeSync() {
         wsLoopActive.set(false)
+        attachmentDownloadManager?.setWebSocketConnected(false)
         reconnectSignal.complete(Unit)
         webSocketClient.close()
         catchUpJob?.cancel()
@@ -239,6 +250,16 @@ class SyncCoordinator(
     fun shutdown() {
         stopRealtimeSync()
         scope.cancel()
+    }
+
+    suspend fun shutdownAndJoin() {
+        val activeCatchUp = catchUpJob
+        val activeRealtime = realtimeJob
+        stopRealtimeSync()
+        activeCatchUp?.cancelAndJoin()
+        activeRealtime?.cancelAndJoin()
+        scope.cancel()
+        scope.coroutineContext[Job]?.join()
     }
 
     fun onNetworkAvailable() {
@@ -287,65 +308,72 @@ class SyncCoordinator(
         updateRelayStatus(settings, R.string.notif_relay_connecting, "Connecting to Relay...")
         var localCatchUpJob: Job? = null
 
-        webSocketClient.connect(settings.relayBaseUrl, token).collect { event ->
-            when (event) {
-                WsClientEvent.Connected -> {
-                    setConnectionState(ConnectionState.CONNECTED)
-                    updateRelayStatus(settings, R.string.notif_relay_connected, "Connected to Outlook Relay")
-                    localCatchUpJob?.cancel()
-                    localCatchUpJob = scope.launch {
-                        val result = refreshNow(triggerCalendarSnapshot = true)
-                        if (result is SyncCycleResult.Success) {
-                            initialCatchUpDone = true
-                            reconnectAttempt.set(0)
-                        }
-                    }.also { catchUpJob = it }
-                }
-
-                is WsClientEvent.Frame -> {
-                    handleWsFrame(settings, event.frame)
-                }
-
-                is WsClientEvent.AuthRejected -> {
-                    setConnectionState(ConnectionState.AUTH_ERROR)
-                    val message = syncError(
-                        settings,
-                        R.string.sync_err_ws_auth,
-                        "WebSocket authentication rejected (HTTP ${event.code}).",
-                        event.code,
-                    )
-                    localEventStore.recordSyncMetadata(lastError = message)
-                    updateRelayStatus(
-                        settings,
-                        R.string.notif_relay_auth_error,
-                        "Authentication error (HTTP ${event.code})",
-                        event.code,
-                    )
-                    webSocketClient.close()
-                }
-
-                is WsClientEvent.Disconnected -> {
-                    if (connectionStateFlow.value != ConnectionState.AUTH_ERROR) {
-                        setConnectionState(
-                            if (event.isError) ConnectionState.NETWORK_ERROR else ConnectionState.DISCONNECTED,
-                        )
+        try {
+            webSocketClient.connect(settings.relayBaseUrl, token).collect { event ->
+                when (event) {
+                    WsClientEvent.Connected -> {
+                        attachmentDownloadManager?.setWebSocketConnected(true)
+                        setConnectionState(ConnectionState.CONNECTED)
+                        updateRelayStatus(settings, R.string.notif_relay_connected, "Connected to Outlook Relay")
+                        localCatchUpJob?.cancelAndJoin()
+                        localCatchUpJob = scope.launch {
+                            val result = refreshNow(triggerCalendarSnapshot = true)
+                            if (result is SyncCycleResult.Success) {
+                                initialCatchUpDone = true
+                                reconnectAttempt.set(0)
+                            }
+                        }.also { catchUpJob = it }
                     }
-                    if (event.isError) {
+
+                    is WsClientEvent.Frame -> handleWsFrame(settings, event.frame)
+
+                    is WsClientEvent.AuthRejected -> {
+                        attachmentDownloadManager?.setWebSocketConnected(false)
+                        setConnectionState(ConnectionState.AUTH_ERROR)
                         val message = syncError(
                             settings,
-                            R.string.sync_err_ws_lost,
-                            "Relay connection lost: ${event.reason}",
-                            event.reason,
+                            R.string.sync_err_ws_auth,
+                            "WebSocket authentication rejected (HTTP ${event.code}).",
+                            event.code,
                         )
                         localEventStore.recordSyncMetadata(lastError = message)
-                        recordConnectionFailure(message)
+                        updateRelayStatus(
+                            settings,
+                            R.string.notif_relay_auth_error,
+                            "Authentication error (HTTP ${event.code})",
+                            event.code,
+                        )
+                        webSocketClient.close()
                     }
-                    updateRelayStatus(settings, R.string.notif_relay_reconnecting, "Reconnecting to Relay...")
+
+                    is WsClientEvent.Disconnected -> {
+                        attachmentDownloadManager?.setWebSocketConnected(false)
+                        if (connectionStateFlow.value != ConnectionState.AUTH_ERROR) {
+                            setConnectionState(
+                                if (event.isError) ConnectionState.NETWORK_ERROR else ConnectionState.DISCONNECTED,
+                            )
+                        }
+                        if (event.isError) {
+                            val message = syncError(
+                                settings,
+                                R.string.sync_err_ws_lost,
+                                "Relay connection lost: ${event.reason}",
+                                event.reason,
+                            )
+                            localEventStore.recordSyncMetadata(lastError = message)
+                            recordConnectionFailure(message)
+                        }
+                        updateRelayStatus(settings, R.string.notif_relay_reconnecting, "Reconnecting to Relay...")
+                    }
                 }
             }
+        } finally {
+            attachmentDownloadManager?.setWebSocketConnected(false)
+            withContext(NonCancellable) {
+                localCatchUpJob?.cancelAndJoin()
+            }
+            if (catchUpJob === localCatchUpJob) catchUpJob = null
         }
-        localCatchUpJob?.cancel()
-        catchUpJob = null
     }
 
     private suspend fun handleWsFrame(settings: AppSettings, frame: WsServerFrame) {
@@ -393,10 +421,24 @@ class SyncCoordinator(
                 )
             }
 
-            is WsServerFrame.Pong,
             is WsServerFrame.AttachmentReady,
-            is WsServerFrame.AttachmentFailed,
+            is WsServerFrame.AttachmentFailed -> attachmentDownloadManager?.onAttachmentFrame(frame)
+
+            is WsServerFrame.Pong,
             is WsServerFrame.Unknown -> Unit
+        }
+    }
+
+    suspend fun syncMailSnapshot(): SyncCycleResult = refreshMutex.withLock {
+        val settings = settingsStore.getSettings()
+        val token = safeGetToken()
+        if (settings.relayBaseUrl.isBlank() || token.isNullOrBlank()) {
+            val message = syncError(settings, R.string.sync_err_missing_config, "Relay URL or mobile token is not configured.")
+            return@withLock SyncCycleResult.MissingConfig(message)
+        }
+        when (val result = syncMailSnapshot(settings, token)) {
+            is RelayCallResult.Success -> SyncCycleResult.Success(eventsApplied = 0)
+            is RelayCallResult.Failure -> handleRelayFailure(result.error, settings)
         }
     }
 
@@ -414,6 +456,7 @@ class SyncCoordinator(
         }
 
         notificationDispatcher.ensureChannels()
+        flushPendingMarkReadActions(settings, token)
         var sinceSeq = localEventStore.getLastSeq()
         var totalApplied = 0
         var isFirstPage = true
@@ -463,6 +506,11 @@ class SyncCoordinator(
             outboxProcessor.processPending(settings.hidePreviewOnLockScreen)
         }
 
+        when (val mailResult = syncMailSnapshot(settings, token)) {
+            is RelayCallResult.Success -> Unit
+            is RelayCallResult.Failure -> return@withLock handleRelayFailure(mailResult.error, settings)
+        }
+
         if (triggerCalendarSnapshot && settings.calendarSyncEnabled) {
             val calErr = reconcileCalendarSnapshot(settings, token)
             if (calErr != null) nonFatalCalendarError = calErr
@@ -492,6 +540,93 @@ class SyncCoordinator(
         )
         clearConnectionFailures()
         SyncCycleResult.Success(eventsApplied = totalApplied)
+    }
+
+    private suspend fun syncMailSnapshot(settings: AppSettings, token: String): RelayCallResult<Int> {
+        var cursor: dev.j3pf.outlookbridge.domain.model.MailSnapshotCursor? = null
+        var totalItems = 0
+        while (true) {
+            val page = when (
+                val result = apiClient.fetchMails(
+                    baseUrl = settings.relayBaseUrl,
+                    token = token,
+                    includeDeleted = false,
+                    limit = MAIL_SNAPSHOT_LIMIT,
+                    before = cursor?.before,
+                    beforeSeq = cursor?.beforeSeq,
+                )
+            ) {
+                is RelayCallResult.Failure -> {
+                    if (result.error is RelayError.UnsupportedOperation) return RelayCallResult.Success(totalItems)
+                    return result
+                }
+                is RelayCallResult.Success -> result.value
+            }
+            if (page.items.isEmpty()) break
+            localEventStore.upsertMailSnapshot(page.items, page.lastSeq)
+            totalItems += page.items.size
+            val nextCursor = MailSnapshotPaginationRules.nextCursor(page.items, MAIL_SNAPSHOT_LIMIT) ?: break
+            if (nextCursor == cursor) break
+            cursor = nextCursor
+        }
+        return RelayCallResult.Success(totalItems)
+    }
+
+    private suspend fun flushPendingMarkReadActions(settings: AppSettings, token: String) {
+        for (action in localEventStore.getPendingMarkReadActions()) {
+            when (
+                val result = apiClient.markMailRead(
+                    settings.relayBaseUrl,
+                    token,
+                    action.mailKey,
+                    read = action.read,
+                )
+            ) {
+                is RelayCallResult.Success -> localEventStore.reconcileMarkReadSuccess(action.mailKey, result.value.updatedSeq)
+                is RelayCallResult.Failure -> {
+                    if (result.error is RelayError.NotFound) {
+                        localEventStore.reconcileMarkReadSuccess(action.mailKey, updatedSeq = null)
+                    } else {
+                        localEventStore.incrementPendingMarkReadAttempt(action.mailKey, result.error.message)
+                        if (result.error is RelayError.NetworkFailure || result.error is RelayError.ServerError) {
+                            scheduleMarkReadRetry()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    suspend fun markMailAsRead(mailKey: String): RelayCallResult<MarkReadResult> {
+        val outcome = localEventStore.markMailReadOptimistic(mailKey)
+        notificationDispatcher.cancelMailNotifications(mailKey, outcome.notificationIdsToCancel)
+        val settings = settingsStore.getSettings()
+        val token = safeGetToken()
+        if (settings.relayBaseUrl.isBlank() || token.isNullOrBlank()) {
+            localEventStore.incrementPendingMarkReadAttempt(mailKey, "Relay URL or mobile token is not configured.")
+            scheduleMarkReadRetry()
+            return RelayCallResult.Failure(RelayError.NetworkFailure("Relay URL or mobile token is not configured."))
+        }
+
+        return when (val result = apiClient.markMailRead(settings.relayBaseUrl, token, mailKey, read = true)) {
+            is RelayCallResult.Success -> {
+                localEventStore.reconcileMarkReadSuccess(mailKey, result.value.updatedSeq)
+                result
+            }
+            is RelayCallResult.Failure -> {
+                if (result.error is RelayError.NotFound) {
+                    localEventStore.reconcileMarkReadSuccess(mailKey, updatedSeq = null)
+                } else if (result.error is RelayError.NetworkFailure || result.error is RelayError.ServerError) {
+                    localEventStore.incrementPendingMarkReadAttempt(mailKey, result.error.message)
+                    scheduleMarkReadRetry()
+                }
+                result
+            }
+        }
+    }
+
+    private fun scheduleMarkReadRetry() {
+        runCatching { markReadRetryScheduler?.invoke() }
     }
 
     private suspend fun dispatchAppliedSideEffects(
@@ -674,5 +809,6 @@ class SyncCoordinator(
 
     companion object {
         private const val FAILURE_ALERT_THRESHOLD = 3
+        private const val MAIL_SNAPSHOT_LIMIT = 500
     }
 }
