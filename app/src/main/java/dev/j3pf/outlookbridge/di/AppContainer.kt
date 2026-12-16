@@ -3,6 +3,7 @@ package dev.j3pf.outlookbridge.di
 import android.content.Context
 import androidx.room.Room
 import dev.j3pf.outlookbridge.calendar.AndroidCalendarSyncAdapter
+import dev.j3pf.outlookbridge.i18n.AppLocale
 import dev.j3pf.outlookbridge.data.local.RoomLocalEventStore
 import dev.j3pf.outlookbridge.data.local.db.OutlookBridgeDatabase
 import dev.j3pf.outlookbridge.data.local.db.RoomCalendarMappingRepository
@@ -14,11 +15,29 @@ import dev.j3pf.outlookbridge.notifications.AndroidNotificationDispatcher
 import dev.j3pf.outlookbridge.notifications.NotificationOutboxProcessor
 import dev.j3pf.outlookbridge.sync.RoomCalendarMappingStore
 import dev.j3pf.outlookbridge.sync.SyncCoordinator
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
 
 class AppContainer(context: Context) {
     private val appContext = context.applicationContext
+    private val languageScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    @Volatile
+    var currentLanguageTag: String = AppLocale.SPANISH
+        private set
+
+    init {
+        languageScope.launch {
+            settingsStore.settings.collect { settings ->
+                currentLanguageTag = AppLocale.normalize(settings.preferredLanguage)
+            }
+        }
+    }
 
     private val okHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -61,11 +80,18 @@ class AppContainer(context: Context) {
     }
 
     val calendarSyncAdapter: AndroidCalendarSyncAdapter by lazy {
-        AndroidCalendarSyncAdapter(appContext, RoomCalendarMappingStore(calendarMappingRepository))
+        AndroidCalendarSyncAdapter(
+            appContext,
+            RoomCalendarMappingStore(calendarMappingRepository),
+            languageProvider = { currentLanguageTag },
+        )
     }
 
     val notificationDispatcher: AndroidNotificationDispatcher by lazy {
-        AndroidNotificationDispatcher(appContext)
+        AndroidNotificationDispatcher(
+            appContext,
+            languageProvider = { currentLanguageTag },
+        )
     }
 
     val outboxProcessor: NotificationOutboxProcessor by lazy {
@@ -82,6 +108,7 @@ class AppContainer(context: Context) {
             outboxProcessor = outboxProcessor,
             tokenStore = tokenStore,
             settingsStore = settingsStore,
+            localizedContext = appContext,
         )
     }
 }

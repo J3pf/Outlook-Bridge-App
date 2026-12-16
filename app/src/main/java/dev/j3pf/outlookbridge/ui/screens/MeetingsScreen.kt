@@ -15,7 +15,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import dev.j3pf.outlookbridge.R
 import dev.j3pf.outlookbridge.ui.MainUiState
+import dev.j3pf.outlookbridge.ui.appStr
 
 @Composable
 fun MeetingsScreen(
@@ -33,19 +35,19 @@ fun MeetingsScreen(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Text("Synced Meetings", style = MaterialTheme.typography.headlineSmall)
+            Text(appStr(R.string.meetings_title), style = MaterialTheme.typography.headlineSmall)
             OutlinedButton(onClick = onRefreshNow, enabled = !state.isRefreshing) {
-                Text(if (state.isRefreshing) "Syncing..." else "Refresh")
+                Text(appStr(if (state.isRefreshing) R.string.action_syncing else R.string.action_refresh))
             }
         }
 
         val targetText = state.diagnostics.selectedCalendarName
-            ?: state.selectedCalendarId?.let { "Calendar ID $it" }
-            ?: "No target calendar selected"
-        Text("Target calendar: $targetText", style = MaterialTheme.typography.bodySmall)
+            ?: state.selectedCalendarId?.let { appStr(R.string.meetings_target_calendar_id, it) }
+            ?: appStr(R.string.meetings_no_target_calendar)
+        Text(appStr(R.string.meetings_target_calendar, targetText), style = MaterialTheme.typography.bodySmall)
 
         if (state.syncedMeetings.isEmpty()) {
-            Text("No synced meetings stored locally.", style = MaterialTheme.typography.bodyMedium)
+            Text(appStr(R.string.meetings_empty), style = MaterialTheme.typography.bodyMedium)
         } else {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(state.syncedMeetings, key = { it.calendarKey }) { meeting ->
@@ -63,10 +65,14 @@ fun MeetingsScreen(
                                 style = MaterialTheme.typography.bodySmall,
                             )
                             meeting.location?.takeIf { it.isNotBlank() }?.let { loc ->
-                                Text("Location: $loc", style = MaterialTheme.typography.bodySmall)
+                                Text(appStr(R.string.meetings_location, loc), style = MaterialTheme.typography.bodySmall)
                             }
                             Text(
-                                "Android Event ID: ${meeting.androidEventId ?: "Pending"} • Updated seq: ${meeting.updatedSeq}",
+                                appStr(
+                                    R.string.meetings_event_meta,
+                                    meeting.androidEventId?.toString() ?: appStr(R.string.meetings_pending_id),
+                                    meeting.updatedSeq,
+                                ),
                                 style = MaterialTheme.typography.labelSmall,
                             )
                         }

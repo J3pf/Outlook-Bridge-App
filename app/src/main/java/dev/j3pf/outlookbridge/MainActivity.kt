@@ -12,14 +12,17 @@ import androidx.activity.viewModels
 import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import dev.j3pf.outlookbridge.domain.model.PermissionStatus
 import dev.j3pf.outlookbridge.notifications.AndroidNotificationDispatcher
 import dev.j3pf.outlookbridge.sync.RelayForegroundService
 import dev.j3pf.outlookbridge.sync.SyncFallbackWorker
+import dev.j3pf.outlookbridge.ui.AppTab
 import dev.j3pf.outlookbridge.ui.OutlookBridgeRootContent
 import dev.j3pf.outlookbridge.ui.OutlookBridgeViewModel
 import dev.j3pf.outlookbridge.ui.ServiceController
 import dev.j3pf.outlookbridge.ui.theme.OutlookBridgeTheme
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
@@ -38,11 +41,15 @@ class MainActivity : ComponentActivity() {
                 }
 
                 override fun stopService() {
-                    SyncFallbackWorker.cancel(applicationContext)
                     RelayForegroundService.stop(applicationContext)
+                }
+
+                override fun ensurePeriodicSync() {
+                    SyncFallbackWorker.ensureScheduled(applicationContext)
                 }
             },
             initialPermissions = readPermissionStatus(),
+            appContext = applicationContext,
         )
     }
 
@@ -64,6 +71,12 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         handleNotificationIntent(intent)
+        val container = (application as OutlookBridgeApp).container
+        lifecycleScope.launch {
+            if (container.settingsStore.getSettings().relayBaseUrl.isNotBlank()) {
+                SyncFallbackWorker.ensureScheduled(applicationContext)
+            }
+        }
 
         setContent {
             val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -82,6 +95,7 @@ class MainActivity : ComponentActivity() {
                     onToggleHideLockScreenPreview = viewModel::toggleHideLockScreenPreview,
                     onRefreshCalendars = viewModel::loadWritableCalendars,
                     onSelectCalendar = viewModel::selectCalendar,
+                    onSelectLanguage = viewModel::selectLanguage,
                     onRequestNotificationPermission = ::requestNotificationPermissionIfNeeded,
                     onRequestCalendarPermissions = ::requestCalendarPermissions,
                     onOpenMail = viewModel::openMailDetail,
@@ -98,6 +112,16 @@ class MainActivity : ComponentActivity() {
         handleNotificationIntent(intent)
     }
 
+    override fun onStart() {
+        super.onStart()
+        (application as OutlookBridgeApp).container.syncCoordinator.onAppForeground()
+    }
+
+    override fun onStop() {
+        (application as OutlookBridgeApp).container.syncCoordinator.onAppBackground()
+        super.onStop()
+    }
+
     override fun onResume() {
         super.onResume()
         viewModel.onPermissionsUpdated(readPermissionStatus())
@@ -108,6 +132,12 @@ class MainActivity : ComponentActivity() {
         if (!mailEventId.isNullOrBlank()) {
             intent.removeExtra(AndroidNotificationDispatcher.EXTRA_MAIL_EVENT_ID)
             viewModel.openMailDetail(mailEventId)
+        }
+
+        val tabName = intent?.getStringExtra(AndroidNotificationDispatcher.EXTRA_INITIAL_TAB)
+        if (!tabName.isNullOrBlank()) {
+            intent.removeExtra(AndroidNotificationDispatcher.EXTRA_INITIAL_TAB)
+            AppTab.entries.firstOrNull { it.name == tabName }?.let(viewModel::selectTab)
         }
     }
 

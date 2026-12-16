@@ -73,13 +73,15 @@ class OutlookBridgeViewModelTest {
     private lateinit var coordinatorScope: CoroutineScope
     private lateinit var coordinator: SyncCoordinator
     private lateinit var viewModel: OutlookBridgeViewModel
+    private lateinit var appContext: Context
+    private lateinit var serviceController: FakeServiceController
 
     @Before
     fun setup() {
         val testDispatcher = UnconfinedTestDispatcher()
         Dispatchers.setMain(testDispatcher)
-        val context = ApplicationProvider.getApplicationContext<Context>()
-        db = Room.inMemoryDatabaseBuilder(context, OutlookBridgeDatabase::class.java)
+        appContext = ApplicationProvider.getApplicationContext()
+        db = Room.inMemoryDatabaseBuilder(appContext, OutlookBridgeDatabase::class.java)
             .allowMainThreadQueries()
             .build()
         localEventStore = RoomLocalEventStore(db)
@@ -110,26 +112,20 @@ class OutlookBridgeViewModelTest {
             settingsStore = settingsStore,
             scope = coordinatorScope,
         )
+        serviceController = FakeServiceController()
         viewModel = OutlookBridgeViewModel(
             syncCoordinator = coordinator,
             localEventStore = localEventStore,
             settingsStore = settingsStore,
             tokenStore = tokenStore,
             calendarSyncAdapter = calendarAdapter,
-            serviceController = object : ServiceController {
-                var started = false
-                override fun startService() {
-                    started = true
-                }
-                override fun stopService() {
-                    started = false
-                }
-            },
+            serviceController = serviceController,
             initialPermissions = PermissionStatus(
                 notificationsGranted = true,
                 readCalendarGranted = true,
                 writeCalendarGranted = true,
             ),
+            appContext = appContext,
         )
     }
 
@@ -151,14 +147,68 @@ class OutlookBridgeViewModelTest {
         advanceUntilIdle()
 
         val afterHealth = viewModel.uiState.value
-        assertTrue(afterHealth.reachabilityStatus?.contains("Reachable", ignoreCase = true) == true)
+        assertTrue(afterHealth.reachabilityStatus?.contains("Accesible", ignoreCase = true) == true)
         assertNull(afterHealth.tokenValidationStatus)
 
         viewModel.validateToken()
         advanceUntilIdle()
         val afterToken = viewModel.uiState.value
         assertTrue(afterToken.tokenValidationStatus?.contains("401", ignoreCase = true) == true ||
-            afterToken.tokenValidationStatus?.contains("Unauthorized", ignoreCase = true) == true)
+            afterToken.tokenValidationStatus?.contains("rechazado", ignoreCase = true) == true)
+    }
+
+    @Test
+    fun `preferred language defaults to Spanish and can switch to English`() = runTest {
+        advanceUntilIdle()
+        assertEquals("es", viewModel.uiState.value.preferredLanguage)
+
+        viewModel.selectLanguage("en")
+        advanceUntilIdle()
+        withContext(Dispatchers.Default) {
+            withTimeout(2_000) {
+                viewModel.uiState.first { it.preferredLanguage == "en" }
+            }
+        }
+
+        assertEquals("en", settingsStore.getSettings().preferredLanguage)
+        assertEquals("en", viewModel.uiState.value.preferredLanguage)
+
+        viewModel.onRelayUrlChanged("https://relay.example.com")
+        viewModel.testReachability()
+        advanceUntilIdle()
+        assertTrue(viewModel.uiState.value.reachabilityStatus?.startsWith("Reachable") == true)
+    }
+
+    @Test
+    fun `saving connection config stores token and schedules periodic sync without starting service`() = runTest {
+        viewModel.onRelayUrlChanged("https://relay.example.com/")
+        viewModel.onTokenInputChanged("replacement-token")
+        viewModel.saveConnectionConfig()
+        val state = withContext(Dispatchers.Default) {
+            withTimeout(2_000) {
+                viewModel.uiState.first { it.tokenValidationStatus != null }
+            }
+        }
+
+        assertEquals("https://relay.example.com", settingsStore.getSettings().relayBaseUrl)
+        assertEquals("replacement-token", tokenStore.getToken())
+        assertEquals(1, serviceController.periodicSyncRequests)
+        assertFalse(serviceController.started)
+        assertEquals("Token guardado en almacenamiento cifrado.", state.tokenValidationStatus)
+    }
+
+    @Test
+    fun `invalid relay URL uses Spanish localized validation message`() = runTest {
+        viewModel.onRelayUrlChanged("http://relay.example.com")
+        viewModel.saveConnectionConfig()
+
+        assertEquals(
+            "Las conexiones públicas deben usar https://; http:// solo se permite para localhost/loopback.",
+            viewModel.uiState.value.configValidationError,
+        )
+        assertEquals("https://relay.example.com", settingsStore.getSettings().relayBaseUrl)
+        assertEquals("secret-bearer-token-xyz", tokenStore.getToken())
+        assertEquals(0, serviceController.periodicSyncRequests)
     }
 
     @Test
@@ -189,7 +239,7 @@ class OutlookBridgeViewModelTest {
         advanceUntilIdle()
 
         assertTrue(viewModel.uiState.value.availableCalendars.isEmpty())
-        assertTrue(viewModel.uiState.value.calendarPickerMessage?.contains("writable", ignoreCase = true) == true)
+        assertTrue(viewModel.uiState.value.calendarPickerMessage?.contains("escribibles", ignoreCase = true) == true)
     }
 
     @Test
@@ -285,6 +335,8 @@ class OutlookBridgeViewModelTest {
                 mailNotificationsEnabled = true,
                 calendarSyncEnabled = true,
                 hidePreviewOnLockScreen = false,
+                preferredLanguage = "es",
+                consecutiveFailures = 0,
             ),
         )
         override val settings: Flow<AppSettings> = flow
@@ -308,6 +360,34 @@ class OutlookBridgeViewModelTest {
                 calendarSyncEnabled = calendarSyncEnabled,
                 hidePreviewOnLockScreen = hideLockScreenPreview,
             )
+        }
+        override suspend fun updatePreferredLanguage(languageTag: String) {
+            flow.value = flow.value.copy(preferredLanguage = languageTag)
+        }
+        override suspend fun recordConnectionFailure(): Int {
+            val failures = flow.value.consecutiveFailures + 1
+            flow.value = flow.value.copy(consecutiveFailures = failures)
+            return failures
+        }
+        override suspend fun resetConnectionFailures() {
+            flow.value = flow.value.copy(consecutiveFailures = 0)
+        }
+    }
+
+    private class FakeServiceController : ServiceController {
+        var started = false
+        var periodicSyncRequests = 0
+
+        override fun startService() {
+            started = true
+        }
+
+        override fun stopService() {
+            started = false
+        }
+
+        override fun ensurePeriodicSync() {
+            periodicSyncRequests++
         }
     }
 }

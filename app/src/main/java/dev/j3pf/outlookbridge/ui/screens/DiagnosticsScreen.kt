@@ -14,7 +14,10 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import dev.j3pf.outlookbridge.R
 import dev.j3pf.outlookbridge.ui.MainUiState
+import dev.j3pf.outlookbridge.ui.appStr
+import dev.j3pf.outlookbridge.ui.labelRes
 
 @Composable
 fun DiagnosticsScreen(
@@ -29,25 +32,35 @@ fun DiagnosticsScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text("Sync Diagnostics", style = MaterialTheme.typography.headlineSmall)
+        Text(appStr(R.string.diag_title), style = MaterialTheme.typography.headlineSmall)
 
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(
                 modifier = Modifier.padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                DiagnosticRow("Connection State", diag.connectionState.name)
-                DiagnosticRow("Foreground Service", if (diag.serviceRunning) "Running" else "Stopped")
-                DiagnosticRow("Background Enabled", if (diag.backgroundEnabled) "Enabled" else "Disabled")
-                DiagnosticRow("WS hello.lastSeq", diag.helloLastSeq?.toString() ?: "—")
-                DiagnosticRow("Local Event Cursor (lastSeq)", diag.localLastSeq.toString())
-                DiagnosticRow("Last Acknowledged (lastAckSeq)", diag.lastAckSeq.toString())
-                DiagnosticRow("Latest Daemon Heartbeat", diag.lastHeartbeatAt ?: "—")
-                DiagnosticRow("Latest Event Received", diag.lastEventAt ?: "—")
-                DiagnosticRow("Last REST Catch-Up", diag.lastRestSyncAt ?: "—")
+                DiagnosticRow(appStr(R.string.diag_connection_state), appStr(diag.connectionState.labelRes()))
                 DiagnosticRow(
-                    "Retained History Gap",
-                    if (diag.historyGapDetected) "Detected" else "None",
+                    appStr(R.string.diag_consecutive_failures),
+                    diag.consecutiveFailures.toString(),
+                )
+                DiagnosticRow(
+                    appStr(R.string.diag_foreground_service),
+                    appStr(if (diag.serviceRunning) R.string.diag_service_running else R.string.diag_service_stopped),
+                )
+                DiagnosticRow(
+                    appStr(R.string.diag_background_mode),
+                    appStr(if (diag.backgroundEnabled) R.string.diag_enabled else R.string.diag_disabled),
+                )
+                DiagnosticRow(appStr(R.string.diag_ws_hello_seq), diag.helloLastSeq?.toString() ?: "—")
+                DiagnosticRow(appStr(R.string.diag_local_seq), diag.localLastSeq.toString())
+                DiagnosticRow(appStr(R.string.diag_ack_seq), diag.lastAckSeq.toString())
+                DiagnosticRow(appStr(R.string.diag_last_heartbeat), diag.lastHeartbeatAt ?: "—")
+                DiagnosticRow(appStr(R.string.diag_last_event), diag.lastEventAt ?: "—")
+                DiagnosticRow(appStr(R.string.diag_last_rest), diag.lastRestSyncAt ?: "—")
+                DiagnosticRow(
+                    appStr(R.string.diag_history_gap),
+                    appStr(if (diag.historyGapDetected) R.string.diag_gap_detected else R.string.diag_gap_none),
                 )
                 diag.historyGapDetail?.let { detail ->
                     Text(
@@ -58,7 +71,7 @@ fun DiagnosticsScreen(
                 }
                 diag.lastError?.let { err ->
                     Text(
-                        "Last Error: $err",
+                        appStr(R.string.diag_last_error, err),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error,
                     )

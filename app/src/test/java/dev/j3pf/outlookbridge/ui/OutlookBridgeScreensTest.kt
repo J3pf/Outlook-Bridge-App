@@ -102,9 +102,9 @@ class OutlookBridgeScreensTest {
             }
         }
 
-        composeRule.onNodeWithText("Setup / Connection").assertIsDisplayed()
-        composeRule.onNodeWithText("Test Reachability (/v1/healthz)").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("Validate Token (/v1/mobile/events)").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Configuración y conexión").assertIsDisplayed()
+        composeRule.onNodeWithText("Probar conexión (/v1/healthz)").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Validar token (/v1/mobile/events)").performScrollTo().assertIsDisplayed()
     }
 
     @Test
@@ -123,6 +123,7 @@ class OutlookBridgeScreensTest {
                 lastRestSyncAt = "2026-12-15T12:02:00Z",
                 historyGapDetected = true,
                 historyGapDetail = "Retained history starts at 50",
+                consecutiveFailures = 3,
                 lastError = "Calendar permission denied",
                 selectedCalendarName = "Outlook Bridge",
                 selectedCalendarId = 1L,
@@ -157,6 +158,8 @@ class OutlookBridgeScreensTest {
         composeRule.onNodeWithText("99").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("85").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("84").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Fallos seguidos de conexión").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("3").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("Retained history starts at 50").performScrollTo().assertIsDisplayed()
     }
 
@@ -236,6 +239,97 @@ class OutlookBridgeScreensTest {
         }
 
         composeRule.onNodeWithText("Budget Signoff").assertIsDisplayed()
-        composeRule.onNodeWithText("Offline / stale cache (DISCONNECTED). Showing Room-stored messages.").assertIsDisplayed()
+        composeRule.onNodeWithText("Caché sin conexión (Desconectado). Mostrando mensajes guardados localmente.").assertIsDisplayed()
+    }
+
+    @Test
+    fun `spanish default strings render across setup and tabs`() {
+        val state = MainUiState(
+            selectedTab = AppTab.SETUP,
+            preferredLanguage = "es",
+            diagnostics = SyncDiagnostics(
+                connectionState = ConnectionState.DISCONNECTED,
+                serviceRunning = false,
+                backgroundEnabled = false,
+                helloLastSeq = null,
+                localLastSeq = 0L,
+                lastAckSeq = 0L,
+                lastHeartbeatAt = null,
+                lastEventAt = null,
+                lastRestSyncAt = null,
+                historyGapDetected = false,
+                historyGapDetail = null,
+                lastError = null,
+                selectedCalendarName = null,
+                selectedCalendarId = null,
+            ),
+        )
+
+        composeRule.setContent {
+            OutlookBridgeTheme {
+                OutlookBridgeRootContent(
+                    state = state,
+                    onSelectTab = {},
+                    onRelayUrlChanged = {},
+                    onTokenInputChanged = {},
+                    onSaveConnectionConfig = {},
+                    onTestReachability = {},
+                    onValidateToken = {},
+                    onToggleBackgroundService = {},
+                    onToggleMailNotifications = {},
+                    onToggleCalendarSync = {},
+                    onToggleHideLockScreenPreview = {},
+                    onSelectLanguage = {},
+                    onRefreshCalendars = {},
+                    onSelectCalendar = {},
+                    onRequestNotificationPermission = {},
+                    onRequestCalendarPermissions = {},
+                    onOpenMail = {},
+                    onCloseMailDetail = {},
+                    onRefreshNow = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("Configuración y conexión").assertIsDisplayed()
+        composeRule.onNodeWithText("Idioma de la aplicación").assertIsDisplayed()
+        composeRule.onNodeWithText("Inglés (English)").assertIsDisplayed()
+        composeRule.onNodeWithText("Probar conexión (/v1/healthz)").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Validar token (/v1/mobile/events)").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun `english strings render when selected regardless of device locale`() {
+        val state = MainUiState(
+            selectedTab = AppTab.SETUP,
+            preferredLanguage = "en",
+        )
+        composeRule.setContent {
+            OutlookBridgeTheme {
+                OutlookBridgeRootContent(
+                    state = state,
+                    onSelectTab = {},
+                    onRelayUrlChanged = {},
+                    onTokenInputChanged = {},
+                    onSaveConnectionConfig = {},
+                    onTestReachability = {},
+                    onValidateToken = {},
+                    onToggleBackgroundService = {},
+                    onToggleMailNotifications = {},
+                    onToggleCalendarSync = {},
+                    onToggleHideLockScreenPreview = {},
+                    onRefreshCalendars = {},
+                    onSelectCalendar = {},
+                    onRequestNotificationPermission = {},
+                    onRequestCalendarPermissions = {},
+                    onOpenMail = {},
+                    onCloseMailDetail = {},
+                    onRefreshNow = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("Setup / Connection").assertIsDisplayed()
+        composeRule.onNodeWithText("Test Reachability (/v1/healthz)").performScrollTo().assertIsDisplayed()
     }
 }

@@ -1,26 +1,40 @@
 package dev.j3pf.outlookbridge.ui
 
+import androidx.annotation.StringRes
+import dev.j3pf.outlookbridge.R
 import dev.j3pf.outlookbridge.domain.model.CalendarMapping
 import dev.j3pf.outlookbridge.domain.model.CalendarTarget
 import dev.j3pf.outlookbridge.domain.model.ConnectionState
 import dev.j3pf.outlookbridge.domain.model.MailMessage
 import dev.j3pf.outlookbridge.domain.model.PermissionStatus
 import dev.j3pf.outlookbridge.domain.model.SyncDiagnostics
+import dev.j3pf.outlookbridge.i18n.AppLocale
 
-enum class AppTab(val label: String) {
-    SETUP("Setup"),
-    INBOX("Inbox"),
-    MEETINGS("Meetings"),
-    DIAGNOSTICS("Diagnostics"),
+enum class AppTab(@StringRes val labelRes: Int) {
+    SETUP(R.string.tab_setup),
+    INBOX(R.string.tab_inbox),
+    MEETINGS(R.string.tab_meetings),
+    DIAGNOSTICS(R.string.tab_diagnostics),
+}
+
+@StringRes
+fun ConnectionState.labelRes(): Int = when (this) {
+    ConnectionState.DISCONNECTED -> R.string.conn_state_disconnected
+    ConnectionState.CONNECTING -> R.string.conn_state_connecting
+    ConnectionState.CONNECTED -> R.string.conn_state_connected
+    ConnectionState.AUTH_ERROR -> R.string.conn_state_auth_error
+    ConnectionState.NETWORK_ERROR -> R.string.conn_state_network_error
 }
 
 interface ServiceController {
     fun startService()
     fun stopService()
+    fun ensurePeriodicSync() = Unit
 }
 
 data class MainUiState(
     val selectedTab: AppTab = AppTab.SETUP,
+    val preferredLanguage: String = AppLocale.SPANISH,
     val relayUrlInput: String = "",
     val tokenInput: String = "",
     val hasSavedToken: Boolean = false,

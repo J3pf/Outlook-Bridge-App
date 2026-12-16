@@ -19,9 +19,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.j3pf.outlookbridge.R
 import dev.j3pf.outlookbridge.domain.model.ConnectionState
 import dev.j3pf.outlookbridge.domain.model.MailMessage
 import dev.j3pf.outlookbridge.ui.MainUiState
+import dev.j3pf.outlookbridge.ui.appStr
+import dev.j3pf.outlookbridge.ui.labelRes
 
 @Composable
 fun MailInboxScreen(
@@ -51,22 +54,25 @@ fun MailInboxScreen(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Text("Recent Mail Inbox", style = MaterialTheme.typography.headlineSmall)
+            Text(appStr(R.string.inbox_title), style = MaterialTheme.typography.headlineSmall)
             OutlinedButton(onClick = onRefreshNow, enabled = !state.isRefreshing) {
-                Text(if (state.isRefreshing) "Syncing..." else "Refresh")
+                Text(appStr(if (state.isRefreshing) R.string.action_syncing else R.string.action_refresh))
             }
         }
 
         if (state.diagnostics.connectionState != ConnectionState.CONNECTED) {
             Text(
-                "Offline / stale cache (${state.diagnostics.connectionState.name}). Showing Room-stored messages.",
+                appStr(
+                    R.string.inbox_offline_cache_notice,
+                    appStr(state.diagnostics.connectionState.labelRes()),
+                ),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.secondary,
             )
         }
 
         if (state.recentMail.isEmpty()) {
-            Text("No cached mail messages yet.", style = MaterialTheme.typography.bodyMedium)
+            Text(appStr(R.string.inbox_empty), style = MaterialTheme.typography.bodyMedium)
         } else {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(state.recentMail, key = { it.eventId }) { mail ->
@@ -84,7 +90,7 @@ fun MailInboxScreen(
                                 style = MaterialTheme.typography.labelLarge,
                             )
                             Text(
-                                mail.subject.ifBlank { "(No subject)" },
+                                mail.subject.ifBlank { appStr(R.string.inbox_no_subject) },
                                 style = MaterialTheme.typography.titleMedium,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -118,15 +124,22 @@ private fun MailDetailView(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         OutlinedButton(onClick = onBack) {
-            Text("Back to Inbox")
+            Text(appStr(R.string.inbox_back))
         }
-        Text(mail.subject.ifBlank { "(No subject)" }, style = MaterialTheme.typography.headlineSmall)
         Text(
-            "From: ${mail.senderName.ifBlank { mail.senderEmailAddress }} <${mail.senderEmailAddress}>",
+            mail.subject.ifBlank { appStr(R.string.inbox_no_subject) },
+            style = MaterialTheme.typography.headlineSmall,
+        )
+        Text(
+            appStr(
+                R.string.inbox_from,
+                mail.senderName.ifBlank { mail.senderEmailAddress },
+                mail.senderEmailAddress,
+            ),
             style = MaterialTheme.typography.bodyMedium,
         )
-        Text("Received: ${mail.receivedTime}", style = MaterialTheme.typography.bodySmall)
-        Text("Folder: ${mail.folderName} • Seq: ${mail.seq}", style = MaterialTheme.typography.bodySmall)
+        Text(appStr(R.string.inbox_received, mail.receivedTime), style = MaterialTheme.typography.bodySmall)
+        Text(appStr(R.string.inbox_folder_seq, mail.folderName, mail.seq), style = MaterialTheme.typography.bodySmall)
         Card(modifier = Modifier.fillMaxWidth()) {
             Text(
                 text = mail.body.ifBlank { mail.bodyPreview },

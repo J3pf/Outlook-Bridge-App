@@ -1,8 +1,10 @@
 package dev.j3pf.outlookbridge.ui
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import dev.j3pf.outlookbridge.R
 import dev.j3pf.outlookbridge.domain.model.CalendarTarget
 import dev.j3pf.outlookbridge.domain.model.PermissionStatus
 import dev.j3pf.outlookbridge.domain.ports.CalendarListResult
@@ -10,12 +12,16 @@ import dev.j3pf.outlookbridge.domain.ports.CalendarSyncAdapter
 import dev.j3pf.outlookbridge.domain.ports.CalendarTargetResult
 import dev.j3pf.outlookbridge.domain.ports.LocalEventStore
 import dev.j3pf.outlookbridge.domain.ports.RelayCallResult
+import dev.j3pf.outlookbridge.domain.ports.RelayError
 import dev.j3pf.outlookbridge.domain.ports.SettingsStore
 import dev.j3pf.outlookbridge.domain.ports.TokenStore
 import dev.j3pf.outlookbridge.domain.rules.RelayUrlValidator
+import dev.j3pf.outlookbridge.domain.rules.UrlValidationError
 import dev.j3pf.outlookbridge.domain.rules.UrlValidationResult
 import dev.j3pf.outlookbridge.sync.SyncCoordinator
 import dev.j3pf.outlookbridge.sync.SyncCycleResult
+import dev.j3pf.outlookbridge.i18n.AppLocale
+import dev.j3pf.outlookbridge.i18n.localizedFor
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -26,6 +32,7 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.util.Locale
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class OutlookBridgeViewModel(
@@ -36,6 +43,7 @@ class OutlookBridgeViewModel(
     private val calendarSyncAdapter: CalendarSyncAdapter,
     private val serviceController: ServiceController,
     initialPermissions: PermissionStatus,
+    private val appContext: Context? = null,
 ) : ViewModel() {
 
     private val selectedMailId = MutableStateFlow<String?>(null)
@@ -68,6 +76,7 @@ class OutlookBridgeViewModel(
                         mailNotificationsEnabled = settings.mailNotificationsEnabled,
                         calendarSyncEnabled = settings.calendarSyncEnabled,
                         hidePreviewOnLockScreen = settings.hidePreviewOnLockScreen,
+                        preferredLanguage = settings.preferredLanguage,
                         selectedCalendarId = settings.selectedCalendarId,
                         recentMail = mail,
                         syncedMeetings = meetings,
@@ -81,6 +90,14 @@ class OutlookBridgeViewModel(
 
     fun selectTab(tab: AppTab) {
         _uiState.update { it.copy(selectedTab = tab) }
+    }
+
+    fun selectLanguage(languageTag: String) {
+        val normalized = AppLocale.normalize(languageTag)
+        _uiState.update { it.copy(preferredLanguage = normalized) }
+        viewModelScope.launch {
+            settingsStore.updatePreferredLanguage(normalized)
+        }
     }
 
     fun onRelayUrlChanged(url: String) {
@@ -106,12 +123,13 @@ class OutlookBridgeViewModel(
         val current = _uiState.value
         val urlResult = RelayUrlValidator.normalizeAndValidate(current.relayUrlInput)
         if (urlResult is UrlValidationResult.Invalid) {
-            _uiState.update { it.copy(configValidationError = urlResult.reason) }
+            _uiState.update { it.copy(configValidationError = str(urlErrorRes(urlResult))) }
             return
         }
         val normalizedUrl = (urlResult as UrlValidationResult.Valid).httpBaseUrl
         viewModelScope.launch {
             settingsStore.updateRelayBaseUrl(normalizedUrl)
+            serviceController.ensurePeriodicSync()
             val newToken = current.tokenInput.trim()
             if (newToken.isNotEmpty()) {
                 syncCoordinator.onTokenReplaced(newToken)
@@ -121,7 +139,7 @@ class OutlookBridgeViewModel(
                         tokenInput = "",
                         hasSavedToken = true,
                         configValidationError = null,
-                        tokenValidationStatus = "Token saved to encrypted storage.",
+                        tokenValidationStatus = str(R.string.vm_token_saved),
                     )
                 }
             } else {
@@ -139,7 +157,7 @@ class OutlookBridgeViewModel(
         val rawUrl = _uiState.value.relayUrlInput
         val urlResult = RelayUrlValidator.normalizeAndValidate(rawUrl)
         if (urlResult is UrlValidationResult.Invalid) {
-            _uiState.update { it.copy(reachabilityStatus = urlResult.reason) }
+            _uiState.update { it.copy(reachabilityStatus = str(urlErrorRes(urlResult))) }
             return
         }
         val normalized = (urlResult as UrlValidationResult.Valid).httpBaseUrl
@@ -151,7 +169,7 @@ class OutlookBridgeViewModel(
                     _uiState.update {
                         it.copy(
                             isTestingReachability = false,
-                            reachabilityStatus = "Reachable (${h.service} v${h.version}, lastSeq=${h.lastSeq}). Healthz does not validate token.",
+                            reachabilityStatus = str(R.string.vm_reachable_format, h.service, h.version, h.lastSeq),
                         )
                     }
                 }
@@ -159,7 +177,7 @@ class OutlookBridgeViewModel(
                     _uiState.update {
                         it.copy(
                             isTestingReachability = false,
-                            reachabilityStatus = "Unreachable: ${res.error.message}",
+                            reachabilityStatus = str(R.string.vm_unreachable_format, res.error.message),
                         )
                     }
                 }
@@ -171,7 +189,7 @@ class OutlookBridgeViewModel(
         val current = _uiState.value
         val urlResult = RelayUrlValidator.normalizeAndValidate(current.relayUrlInput)
         if (urlResult is UrlValidationResult.Invalid) {
-            _uiState.update { it.copy(tokenValidationStatus = urlResult.reason) }
+            _uiState.update { it.copy(tokenValidationStatus = str(urlErrorRes(urlResult))) }
             return
         }
         val normalized = (urlResult as UrlValidationResult.Valid).httpBaseUrl
@@ -182,7 +200,7 @@ class OutlookBridgeViewModel(
                 _uiState.update {
                     it.copy(
                         isValidatingToken = false,
-                        tokenValidationStatus = "No mobile token entered or saved.",
+                        tokenValidationStatus = str(R.string.vm_no_token_entered),
                     )
                 }
                 return@launch
@@ -192,15 +210,20 @@ class OutlookBridgeViewModel(
                     _uiState.update {
                         it.copy(
                             isValidatingToken = false,
-                            tokenValidationStatus = "Token valid (Relay lastSeq=${res.value.lastSeq}).",
+                            tokenValidationStatus = str(R.string.vm_token_valid_format, res.value.lastSeq),
                         )
                     }
                 }
                 is RelayCallResult.Failure -> {
+                    val message = if (res.error is RelayError.Unauthorized) {
+                        str(R.string.vm_token_rejected)
+                    } else {
+                        str(R.string.vm_token_validation_failed, res.error.message)
+                    }
                     _uiState.update {
                         it.copy(
                             isValidatingToken = false,
-                            tokenValidationStatus = "Token check failed: ${res.error.message}",
+                            tokenValidationStatus = message,
                         )
                     }
                 }
@@ -245,7 +268,7 @@ class OutlookBridgeViewModel(
             when (val res = calendarSyncAdapter.listWritableCalendars()) {
                 is CalendarListResult.Success -> {
                     val msg = if (res.calendars.isEmpty()) {
-                        "No writable calendar available on device. Create a local calendar in your calendar app first."
+                        str(R.string.vm_no_writable_calendar)
                     } else {
                         null
                     }
@@ -260,7 +283,7 @@ class OutlookBridgeViewModel(
                     _uiState.update {
                         it.copy(
                             availableCalendars = emptyList(),
-                            calendarPickerMessage = "Calendar read/write permissions are required to list or sync calendars.",
+                            calendarPickerMessage = str(R.string.vm_calendar_permissions_required),
                         )
                     }
                 }
@@ -281,14 +304,18 @@ class OutlookBridgeViewModel(
                 }
                 CalendarTargetResult.PermissionDenied -> {
                     _uiState.update {
-                        it.copy(calendarPickerMessage = "Grant calendar permissions to configure a target calendar.")
+                        it.copy(calendarPickerMessage = str(R.string.vm_calendar_permissions_to_configure))
                     }
                 }
                 is CalendarTargetResult.SelectionRequired -> {
                     _uiState.update {
                         it.copy(
                             availableCalendars = res.available,
-                            calendarPickerMessage = res.reason,
+                            calendarPickerMessage = if (res.available.isEmpty()) {
+                                str(R.string.vm_no_writable_calendar)
+                            } else {
+                                res.reason
+                            },
                         )
                     }
                 }
@@ -309,7 +336,7 @@ class OutlookBridgeViewModel(
             _uiState.update {
                 it.copy(
                     selectedCalendarId = target.calendarId,
-                    calendarPickerMessage = "Selected calendar: ${target.displayName}",
+                    calendarPickerMessage = str(R.string.vm_selected_calendar, target.displayName),
                 )
             }
         }
@@ -349,6 +376,7 @@ class OutlookBridgeViewModel(
         private val calendarSyncAdapter: CalendarSyncAdapter,
         private val serviceController: ServiceController,
         private val initialPermissions: PermissionStatus,
+        private val appContext: Context? = null,
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -360,7 +388,47 @@ class OutlookBridgeViewModel(
                 calendarSyncAdapter = calendarSyncAdapter,
                 serviceController = serviceController,
                 initialPermissions = initialPermissions,
+                appContext = appContext,
             ) as T
         }
+    }
+
+    private fun str(resId: Int, vararg args: Any): String {
+        val localizedContext = appContext?.localizedFor(_uiState.value.preferredLanguage)
+        if (localizedContext != null) return localizedContext.getString(resId, *args)
+
+        val fallback = when (resId) {
+            R.string.vm_token_saved -> "Token guardado en almacenamiento cifrado."
+            R.string.vm_reachable_format -> "Accesible (%1\$s v%2\$s, lastSeq=%3\$d). /healthz no valida el token."
+            R.string.vm_unreachable_format -> "No accesible: %1\$s"
+            R.string.vm_no_token_entered -> "No hay token móvil ingresado ni guardado."
+            R.string.vm_token_valid_format -> "Token válido (lastSeq=%1\$d)."
+            R.string.vm_token_rejected -> "Token rechazado (HTTP 401)."
+            R.string.vm_token_validation_failed -> "Falló la validación del token: %1\$s"
+            R.string.vm_no_writable_calendar -> "No hay calendarios escribibles en el dispositivo. Crea primero un calendario local en tu app de calendario."
+            R.string.vm_calendar_permissions_required -> "Se requieren permisos de lectura y escritura de calendario para listar o sincronizar calendarios."
+            R.string.vm_calendar_permissions_to_configure -> "Concede los permisos de calendario para configurar un calendario de destino."
+            R.string.vm_selected_calendar -> "Calendario seleccionado: %1\$s"
+            R.string.url_err_blank -> "La URL del Relay no puede estar vacía."
+            R.string.url_err_malformed -> "La URL del Relay no tiene un formato válido."
+            R.string.url_err_missing_scheme -> "La URL debe incluir esquema (https://, o http:// solo para pruebas locales)."
+            R.string.url_err_missing_host -> "La URL del Relay debe incluir un host."
+            R.string.url_err_invalid_port -> "El puerto de la URL debe estar entre 1 y 65535."
+            R.string.url_err_public_http -> "Las conexiones públicas deben usar https://; http:// solo se permite para localhost/loopback."
+            R.string.url_err_unsupported_scheme -> "Esquema de URL no compatible."
+            else -> return ""
+        }
+        return if (args.isEmpty()) fallback else String.format(Locale.ROOT, fallback, *args)
+    }
+
+    private fun urlErrorRes(result: UrlValidationResult.Invalid): Int = when (result.errorCode) {
+        UrlValidationError.BLANK -> R.string.url_err_blank
+        UrlValidationError.MALFORMED -> R.string.url_err_malformed
+        UrlValidationError.MISSING_SCHEME -> R.string.url_err_missing_scheme
+        UrlValidationError.MISSING_HOST -> R.string.url_err_missing_host
+        UrlValidationError.INVALID_PORT -> R.string.url_err_invalid_port
+        UrlValidationError.PUBLIC_HTTP_FORBIDDEN -> R.string.url_err_public_http
+        UrlValidationError.UNSUPPORTED_SCHEME -> R.string.url_err_unsupported_scheme
+        null -> R.string.url_err_malformed
     }
 }
