@@ -5,11 +5,13 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import dev.j3pf.outlookbridge.domain.model.AppSettings
 import dev.j3pf.outlookbridge.domain.ports.SettingsStore
+import dev.j3pf.outlookbridge.i18n.AppLocale
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -71,6 +73,30 @@ class DataStoreSettingsStore(
         }
     }
 
+    override suspend fun updatePreferredLanguage(languageTag: String) {
+        dataStore.edit { preferences ->
+            preferences[PREFERRED_LANGUAGE] = AppLocale.normalize(languageTag)
+        }
+    }
+
+    override suspend fun recordConnectionFailure(): Int {
+        var updatedCount = 0
+        dataStore.edit { preferences ->
+            val next = (preferences[CONSECUTIVE_FAILURES] ?: 0) + 1
+            preferences[CONSECUTIVE_FAILURES] = next
+            updatedCount = next
+        }
+        return updatedCount
+    }
+
+    override suspend fun resetConnectionFailures() {
+        dataStore.edit { preferences ->
+            if ((preferences[CONSECUTIVE_FAILURES] ?: 0) != 0) {
+                preferences[CONSECUTIVE_FAILURES] = 0
+            }
+        }
+    }
+
     private suspend fun ensureDeviceId(): String = deviceIdMutex.withLock {
         var deviceId = ""
         dataStore.edit { preferences ->
@@ -91,6 +117,8 @@ class DataStoreSettingsStore(
         mailNotificationsEnabled = preferences[MAIL_NOTIFICATIONS_ENABLED] ?: DEFAULT_MAIL_NOTIFICATIONS_ENABLED,
         calendarSyncEnabled = preferences[CALENDAR_SYNC_ENABLED] ?: DEFAULT_CALENDAR_SYNC_ENABLED,
         hidePreviewOnLockScreen = preferences[HIDE_PREVIEW_ON_LOCK_SCREEN] ?: DEFAULT_HIDE_PREVIEW_ON_LOCK_SCREEN,
+        preferredLanguage = AppLocale.normalize(preferences[PREFERRED_LANGUAGE]),
+        consecutiveFailures = preferences[CONSECUTIVE_FAILURES] ?: 0,
     )
 
     companion object {
@@ -103,6 +131,8 @@ class DataStoreSettingsStore(
         private val MAIL_NOTIFICATIONS_ENABLED = booleanPreferencesKey("mailNotificationsEnabled")
         private val CALENDAR_SYNC_ENABLED = booleanPreferencesKey("calendarSyncEnabled")
         private val HIDE_PREVIEW_ON_LOCK_SCREEN = booleanPreferencesKey("hidePreviewOnLockScreen")
+        private val PREFERRED_LANGUAGE = stringPreferencesKey("preferredLanguage")
+        private val CONSECUTIVE_FAILURES = intPreferencesKey("consecutiveFailures")
 
         private const val DEFAULT_RELAY_BASE_URL = ""
         private const val DEFAULT_BACKGROUND_SERVICE_ENABLED = false

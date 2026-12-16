@@ -4,6 +4,9 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
 import android.os.Build
+import dev.j3pf.outlookbridge.R
+import dev.j3pf.outlookbridge.i18n.AppLocale
+import dev.j3pf.outlookbridge.i18n.localizedFor
 
 object NotificationChannels {
     const val MAIL_ALERTS = "mail_alerts"
@@ -13,34 +16,36 @@ object NotificationChannels {
     fun ensureCreated(
         context: Context,
         mailAlertsImportance: Int = NotificationManager.IMPORTANCE_DEFAULT,
+        languageTag: String = AppLocale.SPANISH,
     ) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val localizedContext = context.localizedFor(languageTag)
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
         manager.createNotificationChannel(
             NotificationChannel(
                 MAIL_ALERTS,
-                "Mail alerts",
+                localizedContext.getString(R.string.channel_mail_name),
                 mailAlertsImportance,
             ).apply {
-                description = "Notifications for new mail received from the relay."
+                description = localizedContext.getString(R.string.channel_mail_desc)
             },
         )
         manager.createNotificationChannel(
             NotificationChannel(
                 CALENDAR_SYNC,
-                "Calendar sync",
+                localizedContext.getString(R.string.channel_calendar_name),
                 NotificationManager.IMPORTANCE_DEFAULT,
             ).apply {
-                description = "Calendar synchronization updates and errors."
+                description = localizedContext.getString(R.string.channel_calendar_desc)
             },
         )
         manager.createNotificationChannel(
             NotificationChannel(
                 RELAY_STATUS,
-                "Relay status",
+                localizedContext.getString(R.string.channel_relay_name),
                 NotificationManager.IMPORTANCE_LOW,
             ).apply {
-                description = "Ongoing relay connection status."
+                description = localizedContext.getString(R.string.channel_relay_desc)
             },
         )
     }

@@ -90,6 +90,9 @@ interface SettingsStore {
         calendarSyncEnabled: Boolean,
         hideLockScreenPreview: Boolean,
     )
+    suspend fun updatePreferredLanguage(languageTag: String) = Unit
+    suspend fun recordConnectionFailure(): Int = 0
+    suspend fun resetConnectionFailures() = Unit
 }
 
 data class CalendarUpsertSyncInput(
@@ -207,4 +210,8 @@ interface NotificationDispatcher {
     )
 
     fun updateRelayStatusNotification(statusText: String)
+
+    fun postConnectionFailureAlert(attempts: Int, detail: String?) = Unit
+
+    fun dismissConnectionFailureAlert() = Unit
 }

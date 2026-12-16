@@ -45,7 +45,10 @@ class AndroidNotificationDispatcherTest {
         dispatcher.ensureChannels()
 
         val manager = context.getSystemService(NotificationManager::class.java)
-        assertEquals(NotificationManager.IMPORTANCE_HIGH, manager.getNotificationChannel(NotificationChannels.MAIL_ALERTS).importance)
+        val mailChannel = manager.getNotificationChannel(NotificationChannels.MAIL_ALERTS)
+        assertEquals(NotificationManager.IMPORTANCE_HIGH, mailChannel.importance)
+        assertEquals("Alertas de correo", mailChannel.name.toString())
+        assertEquals("Notificaciones de nuevos correos recibidos desde el Relay.", mailChannel.description)
         assertNotNull(manager.getNotificationChannel(NotificationChannels.CALENDAR_SYNC))
         assertEquals(NotificationManager.IMPORTANCE_LOW, manager.getNotificationChannel(NotificationChannels.RELAY_STATUS).importance)
     }
@@ -65,7 +68,7 @@ class AndroidNotificationDispatcherTest {
         assertEquals("Subject line\nShort preview", bodyNotification.extras.getCharSequence(Notification.EXTRA_TEXT).toString())
         assertEquals("Full body text", bodyNotification.extras.getCharSequence(NotificationCompat.EXTRA_BIG_TEXT).toString())
         val previewNotification = manager.getNotification(previewEntry.notificationId)
-        assertEquals("New mail", previewNotification.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
+        assertEquals("Nuevo correo", previewNotification.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
         assertEquals("Preview fallback", previewNotification.extras.getCharSequence(Notification.EXTRA_TEXT).toString())
         assertEquals("Preview fallback", previewNotification.extras.getCharSequence(NotificationCompat.EXTRA_BIG_TEXT).toString())
     }
@@ -78,8 +81,22 @@ class AndroidNotificationDispatcherTest {
 
         val notification = shadowOf(context.getSystemService(NotificationManager::class.java))
             .getNotification(DeterministicNotificationId.CALENDAR_SYNC_NOTIFICATION_ID)
-        assertEquals("Calendar sync complete", notification.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
-        assertEquals("2 updated, 1 deleted", notification.extras.getCharSequence(Notification.EXTRA_TEXT).toString())
+        assertEquals("Sincronización de calendario completa", notification.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
+        assertEquals("2 actualizados, 1 eliminados", notification.extras.getCharSequence(Notification.EXTRA_TEXT).toString())
+    }
+
+    @Test
+    fun `language provider keeps English notification strings available`() {
+        val dispatcher = AndroidNotificationDispatcher(context, languageProvider = { "en" })
+        val entry = mailEntry("english-fallback", sender = "  ", subject = "  ", bodyPreview = "  ", body = "  ")
+
+        assertTrue(dispatcher.postMailNotification(entry, hidePreviewOnLockScreen = false))
+
+        val manager = context.getSystemService(NotificationManager::class.java)
+        val notification = shadowOf(manager).getNotification(entry.notificationId)
+        assertEquals("New mail", notification.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
+        assertEquals("Open Outlook Bridge to view this message.", notification.extras.getCharSequence(Notification.EXTRA_TEXT).toString())
+        assertEquals("Mail alerts", manager.getNotificationChannel(NotificationChannels.MAIL_ALERTS).name.toString())
     }
 
     @Test
@@ -140,6 +157,47 @@ class AndroidNotificationDispatcherTest {
         assertEquals(1, dispatcher.postedEvents.size)
         assertEquals(listOf("outbox-event"), store.markedPosted)
         assertEquals(listOf(true), dispatcher.hidePreviewValues)
+    }
+
+    @Test
+    fun `calendar sync summary notification opens meetings on success and diagnostics on error`() {
+        val dispatcher = AndroidNotificationDispatcher(context)
+
+        dispatcher.postCalendarSyncSummary(updatedCount = 1, deletedCount = 0, errorMessage = "Error de prueba")
+        val manager = shadowOf(context.getSystemService(NotificationManager::class.java))
+        val errorNotif = manager.getNotification(DeterministicNotificationId.CALENDAR_SYNC_NOTIFICATION_ID)
+        assertNotNull(errorNotif.contentIntent)
+        val errorIntent = shadowOf(errorNotif.contentIntent).savedIntent
+        assertEquals(MainActivity::class.java.name, errorIntent.component?.className)
+        assertEquals("DIAGNOSTICS", errorIntent.getStringExtra(AndroidNotificationDispatcher.EXTRA_INITIAL_TAB))
+
+        dispatcher.postCalendarSyncSummary(updatedCount = 2, deletedCount = 1, errorMessage = null)
+        val okNotif = manager.getNotification(DeterministicNotificationId.CALENDAR_SYNC_NOTIFICATION_ID)
+        assertNotNull(okNotif.contentIntent)
+        val okIntent = shadowOf(okNotif.contentIntent).savedIntent
+        assertEquals("MEETINGS", okIntent.getStringExtra(AndroidNotificationDispatcher.EXTRA_INITIAL_TAB))
+    }
+
+    @Test
+    fun `connection failure alert is non-ongoing, opens diagnostics, and clears on dismiss`() {
+        val dispatcher = AndroidNotificationDispatcher(context)
+
+        dispatcher.postConnectionFailureAlert(attempts = 3, detail = "Sin conexión")
+        val manager = shadowOf(context.getSystemService(NotificationManager::class.java))
+        val alert = manager.getNotification(DeterministicNotificationId.CONNECTION_ALERT_NOTIFICATION_ID)
+        assertNotNull(alert)
+        assertEquals(0, alert.flags and Notification.FLAG_ONGOING_EVENT)
+        assertNotNull(alert.contentIntent)
+        val intent = shadowOf(alert.contentIntent).savedIntent
+        assertEquals("DIAGNOSTICS", intent.getStringExtra(AndroidNotificationDispatcher.EXTRA_INITIAL_TAB))
+        assertEquals("Sin conexión con Outlook Relay", alert.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
+        assertEquals(
+            "No se pudo conectar tras 3 intentos seguidos: Sin conexión",
+            alert.extras.getCharSequence(Notification.EXTRA_TEXT).toString(),
+        )
+
+        dispatcher.dismissConnectionFailureAlert()
+        assertNull(manager.getNotification(DeterministicNotificationId.CONNECTION_ALERT_NOTIFICATION_ID))
     }
 
     @Test

@@ -1,3 +1,150 @@
 <resources>
     <string name="app_name">Outlook Bridge</string>
+
+    <string name="tab_setup">Configuración</string>
+    <string name="tab_inbox">Bandeja</string>
+    <string name="tab_meetings">Reuniones</string>
+    <string name="tab_diagnostics">Diagnóstico</string>
+
+    <string name="setup_title">Configuración y conexión</string>
+    <string name="setup_endpoint_card_title">Endpoint del Relay y token</string>
+    <string name="setup_relay_url_label">URL base del Relay (https://...)</string>
+    <string name="setup_relay_url_placeholder">https://relay.example/</string>
+    <string name="setup_token_replace_label">Reemplazar token móvil (guardado)</string>
+    <string name="setup_token_label">Token móvil Bearer</string>
+    <string name="setup_save_config">Guardar configuración</string>
+    <string name="setup_test_reachability">Probar conexión (/v1/healthz)</string>
+    <string name="setup_validate_token">Validar token (/v1/mobile/events)</string>
+
+    <string name="setup_delivery_card_title">Entrega en segundo plano y permisos</string>
+    <string name="setup_periodic_sync_hint">La sincronización periódica (~15 min) funciona sin notificación permanente. Activa el servicio continuo solo si necesitas entrega instantánea con la app cerrada (muestra una notificación fija de Android).</string>
+    <string name="setup_bg_service_label">Servicio continuo en tiempo real (notificación fija)</string>
+    <string name="setup_mail_notifications_label">Notificaciones de correo</string>
+    <string name="setup_hide_lock_preview_label">Ocultar vista previa en pantalla bloqueada</string>
+    <string name="setup_calendar_sync_label">Sincronizar reuniones al calendario del dispositivo</string>
+    <string name="setup_notifications_permission_status">Permiso de notificaciones: %1$s</string>
+    <string name="setup_calendar_permissions_status">Permisos de calendario: %1$s</string>
+    <string name="permission_granted">Concedido</string>
+    <string name="permission_denied">Denegado</string>
+    <string name="setup_grant_notifications">Conceder permiso de notificaciones</string>
+    <string name="setup_grant_calendar">Conceder permisos de calendario</string>
+
+    <string name="setup_language_title">Idioma de la aplicación</string>
+    <string name="setup_language_es">Español</string>
+    <string name="setup_language_en">Inglés (English)</string>
+
+    <string name="setup_calendar_picker_title">Selector de calendario de destino</string>
+    <string name="setup_refresh_calendars">Actualizar calendarios escribibles</string>
+
+    <string name="inbox_title">Bandeja reciente</string>
+    <string name="action_syncing">Sincronizando…</string>
+    <string name="action_refresh">Actualizar</string>
+    <string name="inbox_offline_cache_notice">Caché sin conexión (%1$s). Mostrando mensajes guardados localmente.</string>
+    <string name="inbox_empty">Aún no hay correos guardados.</string>
+    <string name="inbox_no_subject">(Sin asunto)</string>
+    <string name="inbox_back">Volver a la bandeja</string>
+    <string name="inbox_from">De: %1$s &lt;%2$s&gt;</string>
+    <string name="inbox_received">Recibido: %1$s</string>
+    <string name="inbox_folder_seq">Carpeta: %1$s • Seq: %2$d</string>
+
+    <string name="meetings_title">Reuniones sincronizadas</string>
+    <string name="meetings_target_calendar">Calendario de destino: %1$s</string>
+    <string name="meetings_target_calendar_id">ID de calendario %1$d</string>
+    <string name="meetings_no_target_calendar">Sin calendario seleccionado</string>
+    <string name="meetings_empty">No hay reuniones sincronizadas guardadas localmente.</string>
+    <string name="meetings_location">Ubicación: %1$s</string>
+    <string name="meetings_event_meta">ID en Android: %1$s • Seq actualizado: %2$d</string>
+    <string name="meetings_pending_id">Pendiente</string>
+
+    <string name="diag_title">Diagnóstico de sincronización</string>
+    <string name="diag_connection_state">Estado de conexión</string>
+    <string name="diag_foreground_service">Servicio en tiempo real</string>
+    <string name="diag_service_running">Activo</string>
+    <string name="diag_service_stopped">Detenido</string>
+    <string name="diag_background_mode">Modo continuo</string>
+    <string name="diag_enabled">Activado</string>
+    <string name="diag_disabled">Desactivado (periódico)</string>
+    <string name="diag_ws_hello_seq">WS hello.lastSeq</string>
+    <string name="diag_local_seq">Cursor local (lastSeq)</string>
+    <string name="diag_ack_seq">Último confirmado (lastAckSeq)</string>
+    <string name="diag_last_heartbeat">Último latido del daemon</string>
+    <string name="diag_last_event">Último evento recibido</string>
+    <string name="diag_last_rest">Última sincronización REST</string>
+    <string name="diag_history_gap">Brecha de historial retenido</string>
+    <string name="diag_gap_detected">Detectada</string>
+    <string name="diag_gap_none">Ninguna</string>
+    <string name="diag_consecutive_failures">Fallos seguidos de conexión</string>
+    <string name="diag_last_error">Último error: %1$s</string>
+
+    <string name="conn_state_disconnected">Desconectado</string>
+    <string name="conn_state_connecting">Conectando</string>
+    <string name="conn_state_connected">Conectado</string>
+    <string name="conn_state_auth_error">Error de autenticación</string>
+    <string name="conn_state_network_error">Error de red</string>
+
+    <string name="vm_token_saved">Token guardado en almacenamiento cifrado.</string>
+    <string name="vm_reachable_format">Accesible (%1$s v%2$s, lastSeq=%3$d). /healthz no valida el token.</string>
+    <string name="vm_unreachable_format">No accesible: %1$s</string>
+    <string name="vm_no_token_entered">No hay token móvil ingresado ni guardado.</string>
+    <string name="vm_token_valid_format">Token válido (lastSeq=%1$d).</string>
+    <string name="vm_token_rejected">Token rechazado (HTTP 401).</string>
+    <string name="vm_token_validation_failed">Falló la validación del token: %1$s</string>
+    <string name="vm_no_writable_calendar">No hay calendarios escribibles en el dispositivo. Crea primero un calendario local en tu app de calendario.</string>
+    <string name="vm_calendar_permissions_required">Se requieren permisos de lectura y escritura de calendario para listar o sincronizar calendarios.</string>
+    <string name="vm_calendar_permissions_to_configure">Concede los permisos de calendario para configurar un calendario de destino.</string>
+    <string name="vm_selected_calendar">Calendario seleccionado: %1$s</string>
+
+    <string name="url_err_blank">La URL del Relay no puede estar vacía.</string>
+    <string name="url_err_malformed">La URL del Relay no tiene un formato válido.</string>
+    <string name="url_err_missing_scheme">La URL debe incluir esquema (https://, o http:// solo para pruebas locales).</string>
+    <string name="url_err_missing_host">La URL del Relay debe incluir un host.</string>
+    <string name="url_err_invalid_port">El puerto de la URL debe estar entre 1 y 65535.</string>
+    <string name="url_err_public_http">Las conexiones públicas deben usar https://; http:// solo se permite para localhost/loopback.</string>
+    <string name="url_err_unsupported_scheme">Esquema de URL no compatible.</string>
+
+    <string name="channel_mail_name">Alertas de correo</string>
+    <string name="channel_mail_desc">Notificaciones de nuevos correos recibidos desde el Relay.</string>
+    <string name="channel_calendar_name">Sincronización de calendario</string>
+    <string name="channel_calendar_desc">Actualizaciones y errores de sincronización de calendario.</string>
+    <string name="channel_relay_name">Estado del Relay</string>
+    <string name="channel_relay_desc">Alertas de conexión y estado opcional del servicio.</string>
+
+    <string name="notif_new_mail_title">Nuevo correo</string>
+    <string name="notif_open_to_view">Abre Outlook Bridge para ver este mensaje.</string>
+    <string name="notif_public_new_mail_text">1 mensaje nuevo · %1$s</string>
+    <string name="notif_calendar_complete_title">Sincronización de calendario completa</string>
+    <string name="notif_calendar_attention_title">La sincronización del calendario requiere atención</string>
+    <string name="notif_calendar_counts">%1$d actualizados, %2$d eliminados</string>
+    <string name="notif_relay_running_default">Servicio en tiempo real activo</string>
+    <string name="notif_relay_active">Sincronización en tiempo real activa</string>
+    <string name="notif_relay_connecting">Conectando con el Relay…</string>
+    <string name="notif_relay_connected">Conectado a Outlook Relay</string>
+    <string name="notif_relay_reconnecting">Reconectando con el Relay…</string>
+    <string name="notif_relay_auth_error">Error de autenticación (HTTP %1$d)</string>
+    <string name="notif_action_stop">Detener</string>
+    <string name="notif_connection_failed_title">Sin conexión con Outlook Relay</string>
+    <string name="notif_connection_failed_body">No se pudo conectar tras %1$d intentos seguidos. Toca para revisar el diagnóstico.</string>
+    <string name="notif_connection_failed_body_detail">No se pudo conectar tras %1$d intentos seguidos: %2$s</string>
+
+    <string name="sync_err_missing_config">Falta configurar la URL del Relay o el token móvil.</string>
+    <string name="sync_err_auth_401">Falló la autenticación (HTTP 401).</string>
+    <string name="sync_err_ws_auth">Autenticación WebSocket rechazada (HTTP %1$d).</string>
+    <string name="sync_err_ws_lost">Se perdió la conexión con el Relay: %1$s</string>
+    <string name="sync_err_ws_frame">Error WebSocket del Relay: %1$s</string>
+    <string name="sync_err_calendar_permission">Permiso de calendario denegado.</string>
+    <string name="sync_err_calendar_permission_required">Se requiere permiso de calendario para sincronizar reuniones.</string>
+
+    <string name="cal_err_permission_denied">Se denegó el acceso al proveedor de calendario.</string>
+    <string name="cal_err_query_rejected">El proveedor de calendario rechazó la consulta.</string>
+    <string name="cal_err_not_writable">El calendario seleccionado no es escribible.</string>
+    <string name="cal_err_no_longer_writable">El calendario seleccionado dejó de ser escribible.</string>
+    <string name="cal_err_no_writable_available">No hay ningún calendario escribible disponible.</string>
+    <string name="cal_err_select_writable">Selecciona un calendario escribible.</string>
+    <string name="cal_err_sync_id_unsupported">El proveedor de calendario no admite _SYNC_ID.</string>
+    <string name="cal_err_sync_id_rejected">El proveedor de calendario rechazó _SYNC_ID.</string>
+    <string name="cal_err_no_event_uri">El proveedor de calendario no devolvió un URI de evento.</string>
+    <string name="cal_err_event_disappeared">El evento del calendario desapareció al actualizar.</string>
+    <string name="cal_err_operation_rejected">El proveedor de calendario rechazó la operación.</string>
+    <string name="cal_err_delete_permission">Permiso denegado al eliminar %1$s.</string>
+    <string name="cal_err_apply_permission">Permiso denegado al aplicar %1$s.</string>
 </resources>

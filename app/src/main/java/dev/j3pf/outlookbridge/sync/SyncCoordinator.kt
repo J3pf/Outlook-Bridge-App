@@ -1,5 +1,7 @@
 package dev.j3pf.outlookbridge.sync
 
+import android.content.Context
+import dev.j3pf.outlookbridge.R
 import dev.j3pf.outlookbridge.domain.model.AppSettings
 import dev.j3pf.outlookbridge.domain.model.CalendarTarget
 import dev.j3pf.outlookbridge.domain.model.ConnectionState
@@ -24,6 +26,7 @@ import dev.j3pf.outlookbridge.domain.ports.TokenStore
 import dev.j3pf.outlookbridge.domain.ports.WsClientEvent
 import dev.j3pf.outlookbridge.domain.rules.BackoffPolicy
 import dev.j3pf.outlookbridge.domain.rules.CursorPaginationRules
+import dev.j3pf.outlookbridge.i18n.localizedFor
 import dev.j3pf.outlookbridge.notifications.NotificationOutboxProcessor
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -66,10 +69,13 @@ class SyncCoordinator(
     private val backoffSleeper: suspend (Long, CompletableDeferred<Unit>) -> Unit = { delayMs, signal ->
         withTimeoutOrNull(delayMs) { signal.await() }
     },
+    private val localizedContext: Context? = null,
 ) {
     private val refreshMutex = Mutex()
     private val calendarMutex = Mutex()
     private val wsLoopActive = AtomicBoolean(false)
+    private val appInForeground = AtomicBoolean(false)
+    private val failureAlertPosted = AtomicBoolean(false)
     private val reconnectAttempt = AtomicInteger(0)
 
     @Volatile
@@ -133,6 +139,7 @@ class SyncCoordinator(
                     lastError = local.lastError,
                     selectedCalendarName = calName,
                     selectedCalendarId = settings.selectedCalendarId,
+                    consecutiveFailures = settings.consecutiveFailures,
                 )
             }.collectLatest { snapshot ->
                 diagnosticsState.value = snapshot
@@ -169,13 +176,19 @@ class SyncCoordinator(
             while (wsLoopActive.get()) {
                 val settings = settingsStore.getSettings()
                 val token = safeGetToken()
-                if (!settings.backgroundServiceEnabled) {
+                if (!settings.backgroundServiceEnabled && !appInForeground.get()) {
                     setConnectionState(ConnectionState.DISCONNECTED)
                     break
                 }
                 if (settings.relayBaseUrl.isBlank() || token.isNullOrBlank()) {
                     setConnectionState(ConnectionState.DISCONNECTED)
-                    localEventStore.recordSyncMetadata(lastError = "Relay URL or mobile token not configured.")
+                    localEventStore.recordSyncMetadata(
+                        lastError = syncError(
+                            settings,
+                            R.string.sync_err_missing_config,
+                            "Relay URL or mobile token not configured.",
+                        ),
+                    )
                     break
                 }
                 if (connectionStateFlow.value == ConnectionState.AUTH_ERROR) {
@@ -192,6 +205,22 @@ class SyncCoordinator(
                 val signal = CompletableDeferred<Unit>().also { reconnectSignal = it }
                 backoffSleeper(delayMs, signal)
             }
+        }
+    }
+
+    fun onAppForeground() {
+        appInForeground.set(true)
+        scope.launch {
+            val settings = settingsStore.getSettings()
+            if (settings.relayBaseUrl.isBlank() || safeGetToken().isNullOrBlank()) return@launch
+            if (connectionStateFlow.value != ConnectionState.AUTH_ERROR) startRealtimeSync()
+        }
+    }
+
+    fun onAppBackground() {
+        appInForeground.set(false)
+        scope.launch {
+            if (!settingsStore.getSettings().backgroundServiceEnabled) stopRealtimeSync()
         }
     }
 
@@ -218,7 +247,7 @@ class SyncCoordinator(
         reconnectSignal.complete(Unit)
         scope.launch {
             val settings = settingsStore.getSettings()
-            if (settings.backgroundServiceEnabled && settings.relayBaseUrl.isNotBlank()) {
+            if ((settings.backgroundServiceEnabled || appInForeground.get()) && settings.relayBaseUrl.isNotBlank()) {
                 if (realtimeJob?.isActive != true) {
                     startRealtimeSync()
                 } else {
@@ -237,9 +266,9 @@ class SyncCoordinator(
         localEventStore.recordSyncMetadata(clearLastError = true)
         val result = refreshNow(triggerCalendarSnapshot = true)
         val settings = settingsStore.getSettings()
-        if (result is SyncCycleResult.Success && settings.backgroundServiceEnabled) {
+        if (result is SyncCycleResult.Success && (settings.backgroundServiceEnabled || appInForeground.get())) {
             setConnectionState(ConnectionState.CONNECTED)
-            if (realtimeJob?.isActive != true && serviceRunningFlow.value) {
+            if (realtimeJob?.isActive != true && (serviceRunningFlow.value || appInForeground.get())) {
                 startRealtimeSync()
             }
         }
@@ -255,14 +284,14 @@ class SyncCoordinator(
     private suspend fun runRealtimeSessionOnce(settings: AppSettings, token: String) {
         initialCatchUpDone = false
         setConnectionState(ConnectionState.CONNECTING)
-        notificationDispatcher.updateRelayStatusNotification("Connecting to Relay...")
+        updateRelayStatus(settings, R.string.notif_relay_connecting, "Connecting to Relay...")
         var localCatchUpJob: Job? = null
 
         webSocketClient.connect(settings.relayBaseUrl, token).collect { event ->
             when (event) {
                 WsClientEvent.Connected -> {
                     setConnectionState(ConnectionState.CONNECTED)
-                    notificationDispatcher.updateRelayStatusNotification("Connected to Outlook Relay")
+                    updateRelayStatus(settings, R.string.notif_relay_connected, "Connected to Outlook Relay")
                     localCatchUpJob?.cancel()
                     localCatchUpJob = scope.launch {
                         val result = refreshNow(triggerCalendarSnapshot = true)
@@ -279,9 +308,19 @@ class SyncCoordinator(
 
                 is WsClientEvent.AuthRejected -> {
                     setConnectionState(ConnectionState.AUTH_ERROR)
-                    val message = "WebSocket authentication rejected (HTTP ${event.code})."
+                    val message = syncError(
+                        settings,
+                        R.string.sync_err_ws_auth,
+                        "WebSocket authentication rejected (HTTP ${event.code}).",
+                        event.code,
+                    )
                     localEventStore.recordSyncMetadata(lastError = message)
-                    notificationDispatcher.updateRelayStatusNotification("Authentication error (HTTP ${event.code})")
+                    updateRelayStatus(
+                        settings,
+                        R.string.notif_relay_auth_error,
+                        "Authentication error (HTTP ${event.code})",
+                        event.code,
+                    )
                     webSocketClient.close()
                 }
 
@@ -290,11 +329,18 @@ class SyncCoordinator(
                         setConnectionState(
                             if (event.isError) ConnectionState.NETWORK_ERROR else ConnectionState.DISCONNECTED,
                         )
-                        if (event.isError) {
-                            localEventStore.recordSyncMetadata(lastError = "Relay connection lost: ${event.reason}")
-                        }
                     }
-                    notificationDispatcher.updateRelayStatusNotification("Reconnecting to Relay...")
+                    if (event.isError) {
+                        val message = syncError(
+                            settings,
+                            R.string.sync_err_ws_lost,
+                            "Relay connection lost: ${event.reason}",
+                            event.reason,
+                        )
+                        localEventStore.recordSyncMetadata(lastError = message)
+                        recordConnectionFailure(message)
+                    }
+                    updateRelayStatus(settings, R.string.notif_relay_reconnecting, "Reconnecting to Relay...")
                 }
             }
         }
@@ -337,7 +383,14 @@ class SyncCoordinator(
             }
 
             is WsServerFrame.Error -> {
-                localEventStore.recordSyncMetadata(lastError = "Relay WS error: ${frame.error}")
+                localEventStore.recordSyncMetadata(
+                    lastError = syncError(
+                        settings,
+                        R.string.sync_err_ws_frame,
+                        "Relay WS error: ${frame.error}",
+                        frame.error,
+                    ),
+                )
             }
 
             is WsServerFrame.Pong, is WsServerFrame.Unknown -> Unit
@@ -348,7 +401,11 @@ class SyncCoordinator(
         val settings = settingsStore.getSettings()
         val token = safeGetToken()
         if (settings.relayBaseUrl.isBlank() || token.isNullOrBlank()) {
-            val msg = "Relay URL or mobile token is not configured."
+            val msg = syncError(
+                settings,
+                R.string.sync_err_missing_config,
+                "Relay URL or mobile token is not configured.",
+            )
             localEventStore.recordSyncMetadata(lastError = msg)
             return@withLock SyncCycleResult.MissingConfig(msg)
         }
@@ -362,7 +419,7 @@ class SyncCoordinator(
         while (true) {
             when (val res = apiClient.fetchEvents(settings.relayBaseUrl, token, sinceSeq, limit = 500)) {
                 is RelayCallResult.Failure -> {
-                    return@withLock handleRelayFailure(res.error)
+                    return@withLock handleRelayFailure(res.error, settings)
                 }
 
                 is RelayCallResult.Success -> {
@@ -415,7 +472,7 @@ class SyncCoordinator(
                 is RelayCallResult.Success -> localEventStore.markAcked(durableSeq)
                 is RelayCallResult.Failure -> {
                     if (ackRes.error is RelayError.Unauthorized) {
-                        return@withLock handleRelayFailure(ackRes.error)
+                        return@withLock handleRelayFailure(ackRes.error, settings)
                     }
                 }
             }
@@ -430,6 +487,7 @@ class SyncCoordinator(
             lastError = nonFatalCalendarError,
             clearLastError = nonFatalCalendarError == null,
         )
+        clearConnectionFailures()
         SyncCycleResult.Success(eventsApplied = totalApplied)
     }
 
@@ -455,7 +513,11 @@ class SyncCoordinator(
                     is CalendarApplyOutcome.Inserted, is CalendarApplyOutcome.Updated -> updatedCount++
                     is CalendarApplyOutcome.Unchanged -> Unit
                     CalendarApplyOutcome.PermissionDenied -> {
-                        lastCalError = "Calendar permission denied."
+                        lastCalError = syncError(
+                            settings,
+                            R.string.sync_err_calendar_permission,
+                            "Calendar permission denied.",
+                        )
                     }
                     is CalendarApplyOutcome.ProviderError -> {
                         lastCalError = outcome.message
@@ -467,7 +529,11 @@ class SyncCoordinator(
                     CalendarDeleteOutcome.Deleted -> deletedCount++
                     CalendarDeleteOutcome.AlreadyAbsent -> Unit
                     CalendarDeleteOutcome.PermissionDenied -> {
-                        lastCalError = "Calendar permission denied."
+                        lastCalError = syncError(
+                            settings,
+                            R.string.sync_err_calendar_permission,
+                            "Calendar permission denied.",
+                        )
                     }
                     is CalendarDeleteOutcome.ProviderError -> {
                         lastCalError = outcome.message
@@ -519,7 +585,13 @@ class SyncCoordinator(
                 target
             }
             CalendarTargetResult.PermissionDenied -> {
-                localEventStore.recordSyncMetadata(lastError = "Calendar permission required to sync meetings.")
+                localEventStore.recordSyncMetadata(
+                    lastError = syncError(
+                        settings,
+                        R.string.sync_err_calendar_permission_required,
+                        "Calendar permission required to sync meetings.",
+                    ),
+                )
                 null
             }
             is CalendarTargetResult.SelectionRequired -> {
@@ -533,13 +605,23 @@ class SyncCoordinator(
         }
     }
 
-    private suspend fun handleRelayFailure(error: RelayError): SyncCycleResult {
+    private suspend fun handleRelayFailure(error: RelayError, settings: AppSettings): SyncCycleResult {
+        val message = if (error is RelayError.Unauthorized) {
+            syncError(settings, R.string.sync_err_auth_401, "Authentication failed (HTTP 401).")
+        } else {
+            error.message
+        }
+        if (
+            error is RelayError.NetworkFailure || error is RelayError.ServerError ||
+            error is RelayError.MalformedPayload || error is RelayError.Unauthorized
+        ) {
+            recordConnectionFailure(message)
+        }
         return when (error) {
             is RelayError.Unauthorized -> {
                 setConnectionState(ConnectionState.AUTH_ERROR)
-                val msg = "Authentication failed (HTTP 401)."
-                localEventStore.recordSyncMetadata(lastError = msg)
-                SyncCycleResult.AuthFailure(msg)
+                localEventStore.recordSyncMetadata(lastError = message)
+                SyncCycleResult.AuthFailure(message)
             }
             is RelayError.InsecureTransport -> {
                 setConnectionState(ConnectionState.NETWORK_ERROR)
@@ -548,9 +630,46 @@ class SyncCoordinator(
             }
             else -> {
                 setConnectionState(ConnectionState.NETWORK_ERROR)
-                localEventStore.recordSyncMetadata(lastError = error.message)
-                SyncCycleResult.NetworkFailure(error.message)
+                localEventStore.recordSyncMetadata(lastError = message)
+                SyncCycleResult.NetworkFailure(message)
             }
         }
+    }
+
+    private suspend fun recordConnectionFailure(detail: String) {
+        val count = settingsStore.recordConnectionFailure()
+        diagnosticsState.value = diagnosticsState.value.copy(consecutiveFailures = count)
+        if (count >= FAILURE_ALERT_THRESHOLD && failureAlertPosted.compareAndSet(false, true)) {
+            notificationDispatcher.postConnectionFailureAlert(count, detail)
+        }
+    }
+
+    private suspend fun clearConnectionFailures() {
+        settingsStore.resetConnectionFailures()
+        diagnosticsState.value = diagnosticsState.value.copy(consecutiveFailures = 0)
+        failureAlertPosted.set(false)
+        notificationDispatcher.dismissConnectionFailureAlert()
+    }
+
+    private fun updateRelayStatus(
+        settings: AppSettings,
+        resourceId: Int,
+        fallback: String,
+        vararg args: Any,
+    ) {
+        if (!serviceRunningFlow.value) return
+        val text = localizedContext?.localizedFor(settings.preferredLanguage)?.getString(resourceId, *args) ?: fallback
+        notificationDispatcher.updateRelayStatusNotification(text)
+    }
+
+    private fun syncError(
+        settings: AppSettings,
+        resourceId: Int,
+        fallback: String,
+        vararg args: Any,
+    ): String = localizedContext?.localizedFor(settings.preferredLanguage)?.getString(resourceId, *args) ?: fallback
+
+    companion object {
+        private const val FAILURE_ALERT_THRESHOLD = 3
     }
 }

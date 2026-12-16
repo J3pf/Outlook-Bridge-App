@@ -217,6 +217,39 @@ class AndroidCalendarSyncAdapterTest {
         assertEquals(0, provider.eventCount())
     }
 
+    @Test
+    fun providerErrorsUseTheSelectedLanguage() = runBlocking {
+        provider.rejectLocalCalendarCreation = true
+        val englishAdapter = AndroidCalendarSyncAdapter(context, store, languageProvider = { "en" })
+
+        val result = englishAdapter.ensureOrCreateTargetCalendar(preferredCalendarId = null)
+
+        assertTrue(result is CalendarTargetResult.SelectionRequired)
+        assertEquals("Select a writable calendar.", (result as CalendarTargetResult.SelectionRequired).reason)
+    }
+
+    @Test
+    fun usesCallerIsSyncAdapterForDedicatedCalendarCreationAndSyncIdMutations() = runBlocking {
+        provider.enforceSyncAdapterOnWrites = true
+        val ready = adapter.ensureOrCreateTargetCalendar(preferredCalendarId = null)
+        assertTrue(ready is CalendarTargetResult.Ready)
+        val dedicated = (ready as CalendarTargetResult.Ready).target
+        assertTrue(dedicated.isLocalDedicated)
+
+        val inserted = adapter.applyCalendarEvent(dedicated, input(seq = 1, subject = "Reunión"))
+        assertTrue("Expected Inserted but got $inserted", inserted is CalendarApplyOutcome.Inserted)
+        val eventId = (inserted as CalendarApplyOutcome.Inserted).androidEventId
+
+        val updated = adapter.applyCalendarEvent(dedicated, input(seq = 2, subject = "Reunión actualizada"))
+        assertEquals(CalendarApplyOutcome.Updated(eventId), updated)
+
+        val deleted = adapter.deleteCalendarEvent(
+            dedicated,
+            dev.j3pf.outlookbridge.domain.ports.CalendarDeleteSyncInput(3, "key-1"),
+        )
+        assertEquals(CalendarDeleteOutcome.Deleted, deleted)
+    }
+
     private fun input(
         seq: Long,
         subject: String = "Meeting",

@@ -37,6 +37,7 @@ internal class FakeCalendarProvider : ContentProvider() {
     var rejectLocalCalendarCreation = false
     var rejectSyncIdWrites = false
     var rejectSyncIdQueries = false
+    var enforceSyncAdapterOnWrites = false
     var queryCount = 0
         private set
     var updateCount = 0
@@ -79,21 +80,33 @@ internal class FakeCalendarProvider : ContentProvider() {
         val input = values ?: ContentValues()
         when (uri.pathSegments.firstOrNull()) {
             "calendars" -> {
+                if (enforceSyncAdapterOnWrites && !hasValidSyncAdapterParams(uri, input.getAsString(CalendarContract.Calendars.ACCOUNT_NAME), input.getAsString(CalendarContract.Calendars.ACCOUNT_TYPE))) {
+                    throw IllegalArgumentException("Only sync adapters may create calendars")
+                }
                 if (rejectLocalCalendarCreation &&
                     input.getAsString(CalendarContract.Calendars.ACCOUNT_TYPE) == CalendarContract.ACCOUNT_TYPE_LOCAL
                 ) {
                     throw SecurityException("Local calendar creation is denied")
                 }
                 val id = nextCalendarId.getAndIncrement()
-                calendars[id] = input.toMap()
+                calendars[id] = input.toMap().apply { put(CalendarContract.Calendars._ID, id) }
                 return Uri.withAppendedPath(uri, id.toString())
             }
             "events" -> {
+                if (enforceSyncAdapterOnWrites && input.containsKey(CalendarContract.Events._SYNC_ID)) {
+                    val calId = input.getAsLong(CalendarContract.Events.CALENDAR_ID)
+                    val cal = calId?.let { calendars[it] }
+                    val expectedName = cal?.get(CalendarContract.Calendars.ACCOUNT_NAME)?.toString()
+                    val expectedType = cal?.get(CalendarContract.Calendars.ACCOUNT_TYPE)?.toString()
+                    if (!hasValidSyncAdapterParams(uri, expectedName, expectedType)) {
+                        throw IllegalArgumentException("Only sync adapters may write to _sync_id")
+                    }
+                }
                 if (rejectSyncIdWrites && input.containsKey(CalendarContract.Events._SYNC_ID)) {
                     throw IllegalArgumentException("_SYNC_ID is not supported")
                 }
                 val id = nextEventId.getAndIncrement()
-                events[id] = input.toMap()
+                events[id] = input.toMap().apply { put(CalendarContract.Events._ID, id) }
                 return Uri.withAppendedPath(uri, id.toString())
             }
             "reminders" -> {
@@ -179,6 +192,17 @@ internal class FakeCalendarProvider : ContentProvider() {
             val expected = args?.getOrNull(index) ?: clause.substringAfter('=', "").trim().trim('"', '\'')
             row[column]?.toString() == expected
         }.all { it }
+    }
+
+    private fun hasValidSyncAdapterParams(uri: Uri, accountName: String?, accountType: String?): Boolean {
+        val isSyncAdapter = uri.getBooleanQueryParameter(CalendarContract.CALLER_IS_SYNCADAPTER, false)
+        val uriName = uri.getQueryParameter(CalendarContract.Calendars.ACCOUNT_NAME)
+        val uriType = uri.getQueryParameter(CalendarContract.Calendars.ACCOUNT_TYPE)
+        return isSyncAdapter &&
+            !uriName.isNullOrBlank() &&
+            !uriType.isNullOrBlank() &&
+            (accountName == null || uriName == accountName) &&
+            (accountType == null || uriType == accountType)
     }
 
     private fun ContentValues.toMap(): MutableMap<String, Any?> =

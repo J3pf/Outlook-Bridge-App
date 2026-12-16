@@ -20,9 +20,10 @@ class BootReceiver : BroadcastReceiver() {
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
                 val settings = app.container.settingsStore.getSettings()
-                if (settings.backgroundServiceEnabled) {
-                    // Always ensure allowed periodic WorkManager fallback; do not crash if OS restricts FGS on boot.
+                if (settings.relayBaseUrl.isNotBlank()) {
                     SyncFallbackWorker.ensureScheduled(context.applicationContext)
+                }
+                if (settings.backgroundServiceEnabled) {
                     try {
                         RelayForegroundService.start(context.applicationContext)
                     } catch (_: RuntimeException) {

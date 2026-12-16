@@ -540,6 +540,60 @@ class SyncCoordinatorTest {
         calCoordinator.shutdown()
     }
 
+    @Test
+    fun `app foreground starts live sync and background stops it when service is disabled`() = runTest {
+        settingsStore.updateBackgroundServiceEnabled(false)
+
+        coordinator.onAppForeground()
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            withTimeout(2_000) {
+                while (wsClient.connectAttempts.get() == 0) delay(10)
+            }
+        }
+        assertEquals(1, wsClient.connectAttempts.get())
+        assertEquals(0, notificationDispatcher.relayStatusUpdates.size)
+
+        coordinator.onAppBackground()
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            withTimeout(2_000) {
+                while (wsClient.closeCalls.get() == 0) delay(10)
+            }
+        }
+        assertEquals(1, wsClient.closeCalls.get())
+        assertEquals(0, notificationDispatcher.relayStatusUpdates.size)
+    }
+
+    @Test
+    fun `periodic mode avoids ongoing relay notification and alerts once after three consecutive failures`() = runTest {
+        settingsStore.updateBackgroundServiceEnabled(false)
+        apiClient.pagesBySinceSeq[0L] = RelayCallResult.Failure(RelayError.NetworkFailure("timeout"))
+
+        coordinator.refreshNow(triggerCalendarSnapshot = false)
+        coordinator.refreshNow(triggerCalendarSnapshot = false)
+        assertEquals(0, notificationDispatcher.relayStatusUpdates.size)
+        assertEquals(0, notificationDispatcher.failureAlerts.size)
+
+        coordinator.refreshNow(triggerCalendarSnapshot = false)
+        assertEquals(1, notificationDispatcher.failureAlerts.size)
+        assertEquals(3, notificationDispatcher.failureAlerts.single().first)
+        assertEquals(3, settingsStore.getSettings().consecutiveFailures)
+        assertEquals(3, coordinator.diagnostics.value.consecutiveFailures)
+
+        // 4th consecutive failure does not spam another alert
+        coordinator.refreshNow(triggerCalendarSnapshot = false)
+        assertEquals(1, notificationDispatcher.failureAlerts.size)
+
+        // Recovery clears the alert and resets counter
+        apiClient.pagesBySinceSeq[0L] = RelayCallResult.Success(EventsPage(emptyList(), false, 0L))
+        apiClient.calendarSnapshotResult = RelayCallResult.Success(CalendarSnapshot(emptyList(), 0L))
+        val recovered = coordinator.refreshNow(triggerCalendarSnapshot = false)
+        assertTrue(recovered is SyncCycleResult.Success)
+        assertEquals(1, notificationDispatcher.dismissedFailureAlerts)
+        assertEquals(0, settingsStore.getSettings().consecutiveFailures)
+        assertEquals(0, coordinator.diagnostics.value.consecutiveFailures)
+        assertEquals(0, notificationDispatcher.relayStatusUpdates.size)
+    }
+
     private fun mailEvent(seq: Long, eventId: String, dedupeKey: String) = RelayEvent(
         seq = seq,
         eventId = eventId,
@@ -591,14 +645,21 @@ class SyncCoordinatorTest {
     private class FakeRelayWebSocketClient : RelayWebSocketClient {
         private val flow = MutableSharedFlow<WsClientEvent>(extraBufferCapacity = 16)
         val sentAcks = mutableListOf<Long>()
-        override fun connect(baseUrl: String, token: String): Flow<WsClientEvent> = flow
+        val connectAttempts = AtomicInteger(0)
+        val closeCalls = AtomicInteger(0)
+        override fun connect(baseUrl: String, token: String): Flow<WsClientEvent> {
+            connectAttempts.incrementAndGet()
+            return flow
+        }
         suspend fun emit(event: WsClientEvent) = flow.emit(event)
         override suspend fun sendAck(deviceId: String, lastAckSeq: Long): Boolean {
             sentAcks += lastAckSeq
             return true
         }
         override suspend fun sendPing(): Boolean = true
-        override fun close() = Unit
+        override fun close() {
+            closeCalls.incrementAndGet()
+        }
     }
 
     private class FakeCalendarSyncAdapter : CalendarSyncAdapter {
@@ -617,13 +678,24 @@ class SyncCoordinatorTest {
 
     private class FakeNotificationDispatcher : NotificationDispatcher {
         val postedMailNotifications = mutableListOf<NotificationOutboxEntry>()
+        val relayStatusUpdates = mutableListOf<String>()
+        val failureAlerts = mutableListOf<Pair<Int, String?>>()
+        var dismissedFailureAlerts = 0
         override fun ensureChannels() = Unit
         override fun postMailNotification(entry: NotificationOutboxEntry, hidePreviewOnLockScreen: Boolean): Boolean {
             postedMailNotifications += entry
             return true
         }
         override fun postCalendarSyncSummary(updatedCount: Int, deletedCount: Int, errorMessage: String?) = Unit
-        override fun updateRelayStatusNotification(statusText: String) = Unit
+        override fun updateRelayStatusNotification(statusText: String) {
+            relayStatusUpdates += statusText
+        }
+        override fun postConnectionFailureAlert(attempts: Int, detail: String?) {
+            failureAlerts += attempts to detail
+        }
+        override fun dismissConnectionFailureAlert() {
+            dismissedFailureAlerts++
+        }
     }
 
     private class FakeTokenStore(private var token: String?) : TokenStore {
@@ -659,6 +731,17 @@ class SyncCoordinatorTest {
                 calendarSyncEnabled = calendarSyncEnabled,
                 hidePreviewOnLockScreen = hideLockScreenPreview,
             )
+        }
+        override suspend fun updatePreferredLanguage(languageTag: String) {
+            state.value = state.value.copy(preferredLanguage = languageTag)
+        }
+        override suspend fun recordConnectionFailure(): Int {
+            val count = state.value.consecutiveFailures + 1
+            state.value = state.value.copy(consecutiveFailures = count)
+            return count
+        }
+        override suspend fun resetConnectionFailures() {
+            state.value = state.value.copy(consecutiveFailures = 0)
         }
     }
 }

@@ -12,18 +12,22 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import dev.j3pf.outlookbridge.MainActivity
+import dev.j3pf.outlookbridge.R
 import dev.j3pf.outlookbridge.domain.model.NotificationOutboxEntry
 import dev.j3pf.outlookbridge.domain.ports.NotificationDispatcher
 import dev.j3pf.outlookbridge.domain.rules.DeterministicNotificationId
+import dev.j3pf.outlookbridge.i18n.AppLocale
+import dev.j3pf.outlookbridge.i18n.localizedFor
 
 class AndroidNotificationDispatcher(
     context: Context,
     private val mailAlertsImportance: Int = NotificationManager.IMPORTANCE_DEFAULT,
+    private val languageProvider: () -> String = { AppLocale.SPANISH },
 ) : NotificationDispatcher {
     private val appContext = context.applicationContext ?: context
 
     override fun ensureChannels() {
-        NotificationChannels.ensureCreated(appContext, mailAlertsImportance)
+        NotificationChannels.ensureCreated(appContext, mailAlertsImportance, languageProvider())
     }
 
     override fun postMailNotification(
@@ -33,11 +37,11 @@ class AndroidNotificationDispatcher(
         if (!canPostNotifications()) return false
         ensureChannels()
 
-        val title = entry.senderDisplay.trim().ifEmpty { "New mail" }
+        val title = entry.senderDisplay.trim().ifEmpty { localizedString(R.string.notif_new_mail_title) }
         val content = listOf(entry.subject.trim(), entry.bodyPreview.trim())
             .filter(String::isNotEmpty)
             .joinToString(separator = "\n")
-            .ifEmpty { "Open Outlook Bridge to view this message." }
+            .ifEmpty { localizedString(R.string.notif_open_to_view) }
         val bigText = entry.body.takeIf { it.isNotBlank() } ?: entry.bodyPreview
         val builder = NotificationCompat.Builder(appContext, NotificationChannels.MAIL_ALERTS)
             .setSmallIcon(android.R.drawable.ic_dialog_email)
@@ -53,8 +57,8 @@ class AndroidNotificationDispatcher(
         if (hidePreviewOnLockScreen) {
             val publicVersion = NotificationCompat.Builder(appContext, NotificationChannels.MAIL_ALERTS)
                 .setSmallIcon(android.R.drawable.ic_dialog_email)
-                .setContentTitle("New mail")
-                .setContentText("1 new message · ${appName()}")
+                .setContentTitle(localizedString(R.string.notif_new_mail_title))
+                .setContentText(localizedString(R.string.notif_public_new_mail_text, appName()))
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                 .setOnlyAlertOnce(true)
                 .build()
@@ -76,8 +80,12 @@ class AndroidNotificationDispatcher(
         if (!canPostNotifications()) return
         ensureChannels()
         val error = errorMessage?.trim()?.takeIf(String::isNotEmpty)
-        val title = if (error == null) "Calendar sync complete" else "Calendar sync needs attention"
-        val text = error ?: "$updatedCount updated, $deletedCount deleted"
+        val title = if (error == null) {
+            localizedString(R.string.notif_calendar_complete_title)
+        } else {
+            localizedString(R.string.notif_calendar_attention_title)
+        }
+        val text = error ?: localizedString(R.string.notif_calendar_counts, updatedCount, deletedCount)
         val notification = NotificationCompat.Builder(appContext, NotificationChannels.CALENDAR_SYNC)
             .setSmallIcon(android.R.drawable.ic_dialog_email)
             .setContentTitle(title)
@@ -85,6 +93,7 @@ class AndroidNotificationDispatcher(
             .setCategory(NotificationCompat.CATEGORY_STATUS)
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .setAutoCancel(true)
+            .setContentIntent(calendarSummaryIntent(error != null))
             .build()
         notifySafely(DeterministicNotificationId.CALENDAR_SYNC_NOTIFICATION_ID, notification)
     }
@@ -100,7 +109,7 @@ class AndroidNotificationDispatcher(
         return NotificationCompat.Builder(appContext, NotificationChannels.RELAY_STATUS)
             .setSmallIcon(android.R.drawable.ic_dialog_email)
             .setContentTitle(appName())
-            .setContentText(statusText.trim().ifEmpty { "Relay service is running" })
+            .setContentText(statusText.trim().ifEmpty { localizedString(R.string.notif_relay_running_default) })
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setOngoing(true)
@@ -108,10 +117,37 @@ class AndroidNotificationDispatcher(
             .setContentIntent(mainActivityIntent())
             .addAction(
                 android.R.drawable.ic_media_pause,
-                "Stop",
+                localizedString(R.string.notif_action_stop),
                 stopServiceIntent(),
             )
             .build()
+    }
+
+    override fun postConnectionFailureAlert(attempts: Int, detail: String?) {
+        if (!canPostNotifications()) return
+        ensureChannels()
+        val body = detail?.trim()?.takeIf(String::isNotEmpty)?.let {
+            localizedString(R.string.notif_connection_failed_body_detail, attempts, it)
+        } ?: localizedString(R.string.notif_connection_failed_body, attempts)
+        val notification = NotificationCompat.Builder(appContext, NotificationChannels.RELAY_STATUS)
+            .setSmallIcon(android.R.drawable.ic_dialog_email)
+            .setContentTitle(localizedString(R.string.notif_connection_failed_title))
+            .setContentText(body)
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setOngoing(false)
+            .setAutoCancel(true)
+            .setContentIntent(mainActivityIntent("DIAGNOSTICS", CONNECTION_ALERT_NOTIFICATION_ID))
+            .build()
+        notifySafely(CONNECTION_ALERT_NOTIFICATION_ID, notification)
+    }
+
+    override fun dismissConnectionFailureAlert() {
+        try {
+            NotificationManagerCompat.from(appContext).cancel(CONNECTION_ALERT_NOTIFICATION_ID)
+        } catch (_: SecurityException) {
+            // Notification permission may have changed since the alert was posted.
+        }
     }
 
     private fun mailContentIntent(entry: NotificationOutboxEntry): PendingIntent =
@@ -124,14 +160,26 @@ class AndroidNotificationDispatcher(
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
-    private fun mainActivityIntent(): PendingIntent =
+    private fun mainActivityIntent(
+        initialTab: String? = null,
+        requestCode: Int = DeterministicNotificationId.SERVICE_NOTIFICATION_ID,
+    ): PendingIntent =
         PendingIntent.getActivity(
             appContext,
-            DeterministicNotificationId.SERVICE_NOTIFICATION_ID,
+            requestCode,
             Intent(appContext, MainActivity::class.java)
+                .apply { initialTab?.let { putExtra(EXTRA_INITIAL_TAB, it) } }
                 .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+
+    private fun calendarSummaryIntent(hasError: Boolean): PendingIntent = mainActivityIntent(
+        initialTab = if (hasError) "DIAGNOSTICS" else "MEETINGS",
+        requestCode = DeterministicNotificationId.CALENDAR_SYNC_NOTIFICATION_ID,
+    )
+
+    private fun localizedString(resourceId: Int, vararg args: Any): String =
+        appContext.localizedFor(languageProvider()).getString(resourceId, *args)
 
     private fun stopServiceIntent(): PendingIntent {
         val serviceClassName = "${appContext.packageName}.sync.RelayForegroundService"
@@ -169,8 +217,10 @@ class AndroidNotificationDispatcher(
 
     companion object {
         const val EXTRA_MAIL_EVENT_ID = "extra_mail_event_id"
+        const val EXTRA_INITIAL_TAB = "extra_initial_tab"
         const val ACTION_STOP_RELAY_SERVICE = "dev.j3pf.outlookbridge.action.STOP_RELAY_SERVICE"
         const val SERVICE_NOTIFICATION_ID = DeterministicNotificationId.SERVICE_NOTIFICATION_ID
+        const val CONNECTION_ALERT_NOTIFICATION_ID = DeterministicNotificationId.CONNECTION_ALERT_NOTIFICATION_ID
 
         private const val STOP_SERVICE_REQUEST_CODE = SERVICE_NOTIFICATION_ID + 1
     }

@@ -99,6 +99,7 @@ data class SyncDiagnostics(
     val lastError: String?,
     val selectedCalendarName: String?,
     val selectedCalendarId: Long?,
+    val consecutiveFailures: Int = 0,
 )
 
 data class AppSettings(
@@ -111,7 +112,13 @@ data class AppSettings(
     val mailNotificationsEnabled: Boolean,
     val calendarSyncEnabled: Boolean,
     val hidePreviewOnLockScreen: Boolean,
-)
+    val preferredLanguage: String = DEFAULT_LANGUAGE_TAG,
+    val consecutiveFailures: Int = 0,
+) {
+    companion object {
+        const val DEFAULT_LANGUAGE_TAG = "es"
+    }
+}
 
 data class PermissionStatus(
     val notificationsGranted: Boolean,

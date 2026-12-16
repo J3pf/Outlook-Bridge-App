@@ -9,6 +9,9 @@ import android.os.IBinder
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import dev.j3pf.outlookbridge.OutlookBridgeApp
+import dev.j3pf.outlookbridge.R
+import dev.j3pf.outlookbridge.i18n.AppLocale
+import dev.j3pf.outlookbridge.i18n.localizedFor
 import dev.j3pf.outlookbridge.notifications.AndroidNotificationDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -33,14 +36,19 @@ class RelayForegroundService : Service() {
                 container.settingsStore.updateBackgroundServiceEnabled(false)
                 container.syncCoordinator.stopRealtimeSync()
                 container.syncCoordinator.setServiceRunning(false)
-                SyncFallbackWorker.cancel(applicationContext)
+                if (container.settingsStore.getSettings().relayBaseUrl.isNotBlank()) {
+                    SyncFallbackWorker.ensureScheduled(applicationContext)
+                } else {
+                    SyncFallbackWorker.cancel(applicationContext)
+                }
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
             return START_NOT_STICKY
         }
 
-        val notification = dispatcher.buildRelayStatusNotification("Outlook Relay sync active")
+        val activeText = applicationContext.localizedFor(AppLocale.SPANISH).getString(R.string.notif_relay_active)
+        val notification = dispatcher.buildRelayStatusNotification(activeText)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             ServiceCompat.startForeground(
                 this,

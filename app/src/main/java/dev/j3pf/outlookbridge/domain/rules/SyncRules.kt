@@ -22,7 +22,20 @@ sealed interface UrlValidationResult {
         }
     }
 
-    data class Invalid(val reason: String) : UrlValidationResult
+    data class Invalid(
+        val reason: String,
+        val errorCode: UrlValidationError? = null,
+    ) : UrlValidationResult
+}
+
+enum class UrlValidationError {
+    BLANK,
+    MALFORMED,
+    MISSING_SCHEME,
+    MISSING_HOST,
+    INVALID_PORT,
+    PUBLIC_HTTP_FORBIDDEN,
+    UNSUPPORTED_SCHEME,
 }
 
 object RelayUrlValidator {
@@ -31,20 +44,26 @@ object RelayUrlValidator {
     fun normalizeAndValidate(rawUrl: String): UrlValidationResult {
         val trimmed = rawUrl.trim().trimEnd('/')
         if (trimmed.isEmpty()) {
-            return UrlValidationResult.Invalid("Relay URL cannot be blank.")
+            return UrlValidationResult.Invalid("Relay URL cannot be blank.", UrlValidationError.BLANK)
         }
         val uri = try {
             URI(trimmed)
         } catch (_: Exception) {
-            return UrlValidationResult.Invalid("Relay URL is malformed.")
+            return UrlValidationResult.Invalid("Relay URL is malformed.", UrlValidationError.MALFORMED)
         }
 
         val scheme = uri.scheme?.lowercase()
-            ?: return UrlValidationResult.Invalid("Relay URL must include a scheme (https://, or http:// for loopback).")
+            ?: return UrlValidationResult.Invalid(
+                "Relay URL must include a scheme (https://, or http:// for loopback).",
+                UrlValidationError.MISSING_SCHEME,
+            )
         val host = uri.host?.lowercase()
-            ?: return UrlValidationResult.Invalid("Relay URL must include a host.")
+            ?: return UrlValidationResult.Invalid("Relay URL must include a host.", UrlValidationError.MISSING_HOST)
         if (uri.port != -1 && uri.port !in 1..65535) {
-            return UrlValidationResult.Invalid("Relay URL port must be between 1 and 65535.")
+            return UrlValidationResult.Invalid(
+                "Relay URL port must be between 1 and 65535.",
+                UrlValidationError.INVALID_PORT,
+            )
         }
 
         val wsScheme = when (scheme) {
@@ -53,11 +72,15 @@ object RelayUrlValidator {
                 if (host !in loopbackHosts) {
                     return UrlValidationResult.Invalid(
                         "Public connections must use https://; http:// is permitted only for loopback testing.",
+                        UrlValidationError.PUBLIC_HTTP_FORBIDDEN,
                     )
                 }
                 "ws"
             }
-            else -> return UrlValidationResult.Invalid("Unsupported URL scheme: $scheme")
+            else -> return UrlValidationResult.Invalid(
+                "Unsupported URL scheme: $scheme",
+                UrlValidationError.UNSUPPORTED_SCHEME,
+            )
         }
 
         val portPart = if (uri.port != -1) ":${uri.port}" else ""
@@ -131,6 +154,7 @@ object BackoffPolicy {
 object DeterministicNotificationId {
     const val SERVICE_NOTIFICATION_ID = 1001
     const val CALENDAR_SYNC_NOTIFICATION_ID = 1002
+    const val CONNECTION_ALERT_NOTIFICATION_ID = 1003
 
     fun fromEventId(eventId: String): Int {
         val digest = MessageDigest.getInstance("SHA-256").digest(eventId.toByteArray(Charsets.UTF_8))
@@ -138,7 +162,7 @@ object DeterministicNotificationId {
             ((digest[1].toInt() and 0xFF) shl 16) or
             ((digest[2].toInt() and 0xFF) shl 8) or
             (digest[3].toInt() and 0xFF)
-        // Always >= 10_000, keeping notification IDs strictly disjoint from reserved service/summary IDs (1001..1002).
+        // Always >= 10_000, keeping notification IDs strictly disjoint from reserved service/summary/alert IDs (1001..1003).
         return (raw % 1_000_000_000) + 10_000
     }
 }

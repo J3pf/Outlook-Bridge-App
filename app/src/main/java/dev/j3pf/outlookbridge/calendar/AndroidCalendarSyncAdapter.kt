@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.database.Cursor
 import android.net.Uri
 import android.provider.CalendarContract
+import dev.j3pf.outlookbridge.R
 import dev.j3pf.outlookbridge.domain.model.CalendarMapping
 import dev.j3pf.outlookbridge.domain.model.CalendarSnapshot
 import dev.j3pf.outlookbridge.domain.model.CalendarSnapshotItem
@@ -22,15 +23,19 @@ import dev.j3pf.outlookbridge.domain.ports.CalendarReconcileOutcome
 import dev.j3pf.outlookbridge.domain.ports.CalendarSyncAdapter
 import dev.j3pf.outlookbridge.domain.ports.CalendarTargetResult
 import dev.j3pf.outlookbridge.domain.ports.CalendarUpsertSyncInput
+import dev.j3pf.outlookbridge.i18n.AppLocale
+import dev.j3pf.outlookbridge.i18n.localizedFor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.TimeZone
 
 /** CalendarContract adapter; the mapping store keeps provider identity separate from provider APIs. */
 class AndroidCalendarSyncAdapter(
     private val context: Context,
     private val mappingStore: CalendarMappingStore,
+    private val languageProvider: () -> String = { AppLocale.SPANISH },
 ) : CalendarSyncAdapter {
     private val resolver: ContentResolver
         get() = context.contentResolver
@@ -41,9 +46,9 @@ class AndroidCalendarSyncAdapter(
         try {
             CalendarListResult.Success(queryWritableCalendars())
         } catch (error: SecurityException) {
-            CalendarListResult.Error(error.message ?: "Calendar provider access was denied.")
+            CalendarListResult.Error(localizedError(R.string.cal_err_permission_denied))
         } catch (error: IllegalArgumentException) {
-            CalendarListResult.Error(error.message ?: "Calendar provider rejected the calendar query.")
+            CalendarListResult.Error(localizedError(R.string.cal_err_query_rejected))
         }
     }
 
@@ -54,9 +59,9 @@ class AndroidCalendarSyncAdapter(
                 val calendars = try {
                     queryWritableCalendars()
                 } catch (error: SecurityException) {
-                    return@withContext CalendarTargetResult.Error(error.message ?: "Calendar provider access was denied.")
+                    return@withContext CalendarTargetResult.Error(localizedError(R.string.cal_err_permission_denied))
                 } catch (error: IllegalArgumentException) {
-                    return@withContext CalendarTargetResult.Error(error.message ?: "Calendar provider rejected the calendar query.")
+                    return@withContext CalendarTargetResult.Error(localizedError(R.string.cal_err_query_rejected))
                 }
 
                 calendars.firstOrNull { it.isLocalDedicated }?.let {
@@ -69,7 +74,11 @@ class AndroidCalendarSyncAdapter(
                 val preferred = calendars.firstOrNull { it.calendarId == preferredCalendarId && it.isWritable }
                 if (preferred != null) return@withContext CalendarTargetResult.Ready(preferred)
                 CalendarTargetResult.SelectionRequired(
-                    reason = if (calendars.isEmpty()) "No writable calendar is available." else "Select a writable calendar.",
+                    reason = if (calendars.isEmpty()) {
+                        localizedError(R.string.cal_err_no_writable_available)
+                    } else {
+                        localizedError(R.string.cal_err_select_writable)
+                    },
                     available = calendars,
                 )
             }
@@ -98,33 +107,38 @@ class AndroidCalendarSyncAdapter(
         input: CalendarDeleteSyncInput,
     ): CalendarDeleteOutcome {
         if (!hasCalendarPermissions()) return CalendarDeleteOutcome.PermissionDenied
-        if (!target.isWritable) return CalendarDeleteOutcome.ProviderError("Selected calendar is not writable.")
+        if (!target.isWritable) return CalendarDeleteOutcome.ProviderError(localizedError(R.string.cal_err_not_writable))
         val mapping = mappingStore.get(input.calendarKey)
         if (mapping != null && input.seq < mapping.updatedSeq) return CalendarDeleteOutcome.AlreadyAbsent
         val writable = try {
             targetStillWritable(target)
         } catch (error: SecurityException) {
-            return CalendarDeleteOutcome.ProviderError(error.message ?: "Calendar provider access was denied.")
+            return CalendarDeleteOutcome.ProviderError(localizedError(R.string.cal_err_permission_denied))
         } catch (error: IllegalArgumentException) {
-            return CalendarDeleteOutcome.ProviderError(error.message ?: "Calendar provider rejected the query.")
+            return CalendarDeleteOutcome.ProviderError(localizedError(R.string.cal_err_query_rejected))
         }
-        if (!writable) return CalendarDeleteOutcome.ProviderError("Selected calendar is no longer writable.")
+        if (!writable) return CalendarDeleteOutcome.ProviderError(localizedError(R.string.cal_err_no_longer_writable))
 
         return try {
-            var event = mapping?.androidEventId?.let { queryEventById(it) }
+            var event = mapping?.androidEventId?.let { queryEventById(it, target) }
             val mappedEventIsInAnotherCalendar = event != null && event.calendarId != target.calendarId
             if (mappedEventIsInAnotherCalendar) event = null
             if (event == null) {
                 if (!mappedEventIsInAnotherCalendar) mapping?.androidEventId?.let(::deleteReminders)
                 if (mapping != null && !target.syncIdSupported) {
-                    return CalendarDeleteOutcome.ProviderError("Calendar provider does not support _SYNC_ID.")
+                    return CalendarDeleteOutcome.ProviderError(localizedError(R.string.cal_err_sync_id_unsupported))
                 }
-                event = findEventBySyncId(target.calendarId, input.calendarKey)
+                event = findEventBySyncId(target, input.calendarKey)
             }
             val eventId = event?.id
             if (eventId != null) {
                 deleteReminders(eventId)
-                resolver.delete(ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, eventId), null, null)
+                resolver.delete(
+                    ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, eventId)
+                        .asSyncAdapterUri(target.accountName, target.accountType),
+                    null,
+                    null,
+                )
             }
             val deletedMapping = (mapping ?: emptyMapping(input.calendarKey, input.seq)).copy(
                 androidEventId = eventId ?: mapping?.androidEventId,
@@ -134,11 +148,11 @@ class AndroidCalendarSyncAdapter(
             mappingStore.save(deletedMapping)
             if (eventId == null) CalendarDeleteOutcome.AlreadyAbsent else CalendarDeleteOutcome.Deleted
         } catch (error: SyncIdProviderException) {
-            CalendarDeleteOutcome.ProviderError(error.message ?: "Calendar provider does not support _SYNC_ID.")
+            CalendarDeleteOutcome.ProviderError(localizedError(R.string.cal_err_sync_id_rejected))
         } catch (error: SecurityException) {
-            CalendarDeleteOutcome.ProviderError(error.message ?: "Calendar provider access was denied.")
+            CalendarDeleteOutcome.ProviderError(localizedError(R.string.cal_err_permission_denied))
         } catch (error: IllegalArgumentException) {
-            CalendarDeleteOutcome.ProviderError(error.message ?: "Calendar provider rejected the operation.")
+            CalendarDeleteOutcome.ProviderError(localizedError(R.string.cal_err_operation_rejected))
         }
     }
 
@@ -156,7 +170,7 @@ class AndroidCalendarSyncAdapter(
                 if (item.deleted) {
                     when (val outcome = deleteCalendarEventLocked(target, CalendarDeleteSyncInput(item.updatedSeq, item.calendarKey))) {
                         CalendarDeleteOutcome.Deleted, CalendarDeleteOutcome.AlreadyAbsent -> deleted++
-                        CalendarDeleteOutcome.PermissionDenied -> errors += "Permission denied while deleting ${item.calendarKey}."
+                        CalendarDeleteOutcome.PermissionDenied -> errors += localizedError(R.string.cal_err_delete_permission, item.calendarKey)
                         is CalendarDeleteOutcome.ProviderError -> errors += outcome.message
                     }
                 } else {
@@ -167,7 +181,7 @@ class AndroidCalendarSyncAdapter(
                         item.contentHash,
                     )) {
                         is CalendarApplyOutcome.Inserted, is CalendarApplyOutcome.Updated, is CalendarApplyOutcome.Unchanged -> upserted++
-                        CalendarApplyOutcome.PermissionDenied -> errors += "Permission denied while applying ${item.calendarKey}."
+                        CalendarApplyOutcome.PermissionDenied -> errors += localizedError(R.string.cal_err_apply_permission, item.calendarKey)
                         is CalendarApplyOutcome.ProviderError -> errors += outcome.message
                     }
                 }
@@ -182,7 +196,7 @@ class AndroidCalendarSyncAdapter(
         contentHash: String,
     ): CalendarApplyOutcome {
         if (!hasCalendarPermissions()) return CalendarApplyOutcome.PermissionDenied
-        if (!target.isWritable) return CalendarApplyOutcome.ProviderError("Selected calendar is not writable.")
+        if (!target.isWritable) return CalendarApplyOutcome.ProviderError(localizedError(R.string.cal_err_not_writable))
         val values = CalendarFieldMapper.map(input.payload)
         val existingMapping = mappingStore.get(input.payload.calendarKey)
         if (existingMapping != null && input.seq < existingMapping.updatedSeq) {
@@ -191,39 +205,42 @@ class AndroidCalendarSyncAdapter(
         val writable = try {
             targetStillWritable(target)
         } catch (error: SecurityException) {
-            return CalendarApplyOutcome.ProviderError(error.message ?: "Calendar provider access was denied.")
+            return CalendarApplyOutcome.ProviderError(localizedError(R.string.cal_err_permission_denied))
         } catch (error: IllegalArgumentException) {
-            return CalendarApplyOutcome.ProviderError(error.message ?: "Calendar provider rejected the query.")
+            return CalendarApplyOutcome.ProviderError(localizedError(R.string.cal_err_query_rejected))
         }
-        if (!writable) return CalendarApplyOutcome.ProviderError("Selected calendar is no longer writable.")
+        if (!writable) return CalendarApplyOutcome.ProviderError(localizedError(R.string.cal_err_no_longer_writable))
         if (!target.syncIdSupported && existingMapping?.androidEventId == null) {
-            return CalendarApplyOutcome.ProviderError("Calendar provider does not support _SYNC_ID.", syncIdUnsupported = true)
+            return CalendarApplyOutcome.ProviderError(localizedError(R.string.cal_err_sync_id_unsupported), syncIdUnsupported = true)
         }
 
         return try {
-            var event = existingMapping?.androidEventId?.let { queryEventById(it) }
+            var event = existingMapping?.androidEventId?.let { queryEventById(it, target) }
             if (event != null && event.calendarId != target.calendarId) event = null
-            if (event == null) event = findEventBySyncId(target.calendarId, input.payload.calendarKey)
+            if (event == null) event = findEventBySyncId(target, input.payload.calendarKey)
             if (event == null) {
                 if (!target.syncIdSupported) {
-                    return CalendarApplyOutcome.ProviderError("Calendar provider does not support _SYNC_ID.", syncIdUnsupported = true)
+                    return CalendarApplyOutcome.ProviderError(localizedError(R.string.cal_err_sync_id_unsupported), syncIdUnsupported = true)
                 }
                 val insertValues = values.toContentValues(target.calendarId).apply {
                     put(CalendarContract.Events._SYNC_ID, input.payload.calendarKey)
                 }
                 val insertedUri = try {
-                    resolver.insert(CalendarContract.Events.CONTENT_URI, insertValues)
+                    resolver.insert(
+                        CalendarContract.Events.CONTENT_URI.asSyncAdapterUri(target.accountName, target.accountType),
+                        insertValues,
+                    )
                 } catch (error: SecurityException) {
                     return CalendarApplyOutcome.ProviderError(
-                        error.message ?: "Calendar provider rejected _SYNC_ID.",
+                        localizedError(R.string.cal_err_sync_id_rejected),
                         syncIdUnsupported = true,
                     )
                 } catch (error: IllegalArgumentException) {
                     return CalendarApplyOutcome.ProviderError(
-                        error.message ?: "Calendar provider rejected _SYNC_ID.",
+                        localizedError(R.string.cal_err_sync_id_rejected),
                         syncIdUnsupported = true,
                     )
-                } ?: return CalendarApplyOutcome.ProviderError("Calendar provider did not return an event URI.")
+                } ?: return CalendarApplyOutcome.ProviderError(localizedError(R.string.cal_err_no_event_uri))
                 val eventId = ContentUris.parseId(insertedUri)
                 replaceReminders(eventId, values.reminderMinutes)
                 mappingStore.save(input.payload.toMapping(eventId, contentHash, input.seq))
@@ -240,25 +257,26 @@ class AndroidCalendarSyncAdapter(
             }
             if (eventChanged || contentHashChanged) {
                 val count = resolver.update(
-                    ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, event.id),
+                    ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, event.id)
+                        .asSyncAdapterUri(target.accountName, target.accountType),
                     expected,
                     null,
                     null,
                 )
-                if (count == 0) return CalendarApplyOutcome.ProviderError("Calendar event disappeared during update.")
+                if (count == 0) return CalendarApplyOutcome.ProviderError(localizedError(R.string.cal_err_event_disappeared))
             }
             if (remindersChanged) replaceReminders(event.id, values.reminderMinutes)
             mappingStore.save(input.payload.toMapping(event.id, contentHash, input.seq))
             CalendarApplyOutcome.Updated(event.id)
         } catch (error: SyncIdProviderException) {
             CalendarApplyOutcome.ProviderError(
-                error.message ?: "Calendar provider does not support _SYNC_ID.",
+                localizedError(R.string.cal_err_sync_id_rejected),
                 syncIdUnsupported = true,
             )
         } catch (error: SecurityException) {
-            CalendarApplyOutcome.ProviderError(error.message ?: "Calendar provider access was denied.")
+            CalendarApplyOutcome.ProviderError(localizedError(R.string.cal_err_permission_denied))
         } catch (error: IllegalArgumentException) {
-            CalendarApplyOutcome.ProviderError(error.message ?: "Calendar provider rejected the operation.")
+            CalendarApplyOutcome.ProviderError(localizedError(R.string.cal_err_operation_rejected))
         }
     }
 
@@ -307,10 +325,14 @@ class AndroidCalendarSyncAdapter(
             put("calendar_color", DEFAULT_CALENDAR_COLOR)
             put(CalendarContract.Calendars.VISIBLE, 1)
             put(CalendarContract.Calendars.SYNC_EVENTS, 1)
+            put(CalendarContract.Calendars.CALENDAR_TIME_ZONE, TimeZone.getDefault().id)
             put(CAL_ACCESS_LEVEL_COLUMN, CalendarContract.Calendars.CAL_ACCESS_OWNER)
         }
         return try {
-            val uri = resolver.insert(CalendarContract.Calendars.CONTENT_URI, values) ?: return null
+            val uri = resolver.insert(
+                CalendarContract.Calendars.CONTENT_URI.asSyncAdapterUri(LOCAL_ACCOUNT_NAME, CalendarContract.ACCOUNT_TYPE_LOCAL),
+                values,
+            ) ?: return null
             val id = ContentUris.parseId(uri)
             CalendarTarget(
                 calendarId = id,
@@ -342,23 +364,35 @@ class AndroidCalendarSyncAdapter(
         } ?: throw IllegalArgumentException("Calendar provider returned no calendar cursor.")
     }
 
-    private fun queryEventById(eventId: Long): ProviderEvent? = querySingleEvent(
-        ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, eventId),
+    private fun queryEventById(eventId: Long, target: CalendarTarget): ProviderEvent? = querySingleEvent(
+        ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, eventId)
+            .asSyncAdapterUri(target.accountName, target.accountType),
         null,
         null,
     )
 
-    private fun findEventBySyncId(calendarId: Long, calendarKey: String): ProviderEvent? = try {
+    private fun findEventBySyncId(target: CalendarTarget, calendarKey: String): ProviderEvent? = try {
         querySingleEvent(
-            CalendarContract.Events.CONTENT_URI,
+            CalendarContract.Events.CONTENT_URI.asSyncAdapterUri(target.accountName, target.accountType),
             "${CalendarContract.Events.CALENDAR_ID} = ? AND ${CalendarContract.Events._SYNC_ID} = ?",
-            arrayOf(calendarId.toString(), calendarKey),
+            arrayOf(target.calendarId.toString(), calendarKey),
         )
     } catch (error: SecurityException) {
-        throw SyncIdProviderException(error.message ?: "Calendar provider rejected _SYNC_ID query.")
+        throw SyncIdProviderException(localizedError(R.string.cal_err_sync_id_rejected))
     } catch (error: IllegalArgumentException) {
-        throw SyncIdProviderException(error.message ?: "Calendar provider rejected _SYNC_ID query.")
+        throw SyncIdProviderException(localizedError(R.string.cal_err_sync_id_rejected))
     }
+
+    private fun Uri.asSyncAdapterUri(accountName: String?, accountType: String?): Uri = buildUpon().apply {
+        appendQueryParameter(CalendarContract.CALLER_IS_SYNCADAPTER, "true")
+        if (!accountName.isNullOrBlank() && !accountType.isNullOrBlank()) {
+            appendQueryParameter(CalendarContract.Calendars.ACCOUNT_NAME, accountName)
+            appendQueryParameter(CalendarContract.Calendars.ACCOUNT_TYPE, accountType)
+        }
+    }.build()
+
+    private fun localizedError(resourceId: Int, vararg args: Any): String =
+        context.localizedFor(languageProvider()).getString(resourceId, *args)
 
     private fun querySingleEvent(uri: Uri, selection: String?, selectionArgs: Array<String>?): ProviderEvent? {
         resolver.query(uri, EVENT_PROJECTION, selection, selectionArgs, null)?.use { cursor ->
