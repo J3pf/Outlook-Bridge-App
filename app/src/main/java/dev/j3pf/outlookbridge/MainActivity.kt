@@ -93,6 +93,7 @@ class MainActivity : ComponentActivity() {
                     onToggleMailNotifications = viewModel::toggleMailNotifications,
                     onToggleCalendarSync = viewModel::toggleCalendarSync,
                     onToggleHideLockScreenPreview = viewModel::toggleHideLockScreenPreview,
+                    onToggleTreatRelayZAsLocalTime = viewModel::toggleTreatRelayZAsLocalTime,
                     onRefreshCalendars = viewModel::loadWritableCalendars,
                     onSelectCalendar = viewModel::selectCalendar,
                     onSelectLanguage = viewModel::selectLanguage,

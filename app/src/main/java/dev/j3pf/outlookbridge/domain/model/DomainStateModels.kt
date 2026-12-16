@@ -114,6 +114,7 @@ data class AppSettings(
     val hidePreviewOnLockScreen: Boolean,
     val preferredLanguage: String = DEFAULT_LANGUAGE_TAG,
     val consecutiveFailures: Int = 0,
+    val treatRelayZAsLocalTime: Boolean = true,
 ) {
     companion object {
         const val DEFAULT_LANGUAGE_TAG = "es"

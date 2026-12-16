@@ -22,6 +22,8 @@
     <string name="setup_mail_notifications_label">Notificaciones de correo</string>
     <string name="setup_hide_lock_preview_label">Ocultar vista previa en pantalla bloqueada</string>
     <string name="setup_calendar_sync_label">Sincronizar reuniones al calendario del dispositivo</string>
+    <string name="setup_treat_z_as_local_label">Ajustar horas …Z del Relay a hora local</string>
+    <string name="setup_treat_z_as_local_hint">Compensa servidores Outlook que envían la hora local marcada como UTC (Z), evitando el desfase horario en reuniones y correos.</string>
     <string name="setup_notifications_permission_status">Permiso de notificaciones: %1$s</string>
     <string name="setup_calendar_permissions_status">Permisos de calendario: %1$s</string>
     <string name="permission_granted">Concedido</string>

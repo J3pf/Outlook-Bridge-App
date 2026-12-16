@@ -27,7 +27,7 @@ interface MailMessageDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insert(entity: MailMessageEntity): Long
 
-    @Query("SELECT * FROM mail_messages ORDER BY seq DESC LIMIT :limit")
+    @Query("SELECT * FROM mail_messages ORDER BY receivedTime DESC, seq DESC LIMIT :limit")
     fun observeRecent(limit: Int): Flow<List<MailMessageEntity>>
 
     @Query("SELECT * FROM mail_messages WHERE eventId = :eventId LIMIT 1")

@@ -79,6 +79,12 @@ class DataStoreSettingsStore(
         }
     }
 
+    override suspend fun updateTreatRelayZAsLocalTime(enabled: Boolean) {
+        dataStore.edit { preferences ->
+            preferences[TREAT_RELAY_Z_AS_LOCAL_TIME] = enabled
+        }
+    }
+
     override suspend fun recordConnectionFailure(): Int {
         var updatedCount = 0
         dataStore.edit { preferences ->
@@ -119,6 +125,7 @@ class DataStoreSettingsStore(
         hidePreviewOnLockScreen = preferences[HIDE_PREVIEW_ON_LOCK_SCREEN] ?: DEFAULT_HIDE_PREVIEW_ON_LOCK_SCREEN,
         preferredLanguage = AppLocale.normalize(preferences[PREFERRED_LANGUAGE]),
         consecutiveFailures = preferences[CONSECUTIVE_FAILURES] ?: 0,
+        treatRelayZAsLocalTime = preferences[TREAT_RELAY_Z_AS_LOCAL_TIME] ?: true,
     )
 
     companion object {
@@ -133,6 +140,7 @@ class DataStoreSettingsStore(
         private val HIDE_PREVIEW_ON_LOCK_SCREEN = booleanPreferencesKey("hidePreviewOnLockScreen")
         private val PREFERRED_LANGUAGE = stringPreferencesKey("preferredLanguage")
         private val CONSECUTIVE_FAILURES = intPreferencesKey("consecutiveFailures")
+        private val TREAT_RELAY_Z_AS_LOCAL_TIME = booleanPreferencesKey("treatRelayZAsLocalTime")
 
         private const val DEFAULT_RELAY_BASE_URL = ""
         private const val DEFAULT_BACKGROUND_SERVICE_ENABLED = false

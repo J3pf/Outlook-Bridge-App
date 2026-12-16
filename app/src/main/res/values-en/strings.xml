@@ -22,6 +22,8 @@
     <string name="setup_mail_notifications_label">Mail Notifications</string>
     <string name="setup_hide_lock_preview_label">Hide Mail Preview on Lock Screen</string>
     <string name="setup_calendar_sync_label">Sync Meetings to Device Calendar</string>
+    <string name="setup_treat_z_as_local_label">Treat Relay …Z timestamps as local time</string>
+    <string name="setup_treat_z_as_local_hint">Compensates Outlook daemons that emit local wall-clock time stamped with Z, preventing timezone offsets.</string>
     <string name="setup_notifications_permission_status">Notifications permission: %1$s</string>
     <string name="setup_calendar_permissions_status">Calendar permissions: %1$s</string>
     <string name="permission_granted">Granted</string>

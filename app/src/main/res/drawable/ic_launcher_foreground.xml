@@ -1,0 +1,19 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Clean envelope + bridge calendar badge inside 108dp adaptive safe zone -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M29,36h50c2.76,0 5,2.24 5,5v26c0,2.76 -2.24,5 -5,5H29c-2.76,0 -5,-2.24 -5,-5V41c0,-2.76 2.24,-5 5,-5z" />
+    <path
+        android:fillColor="#0F6CBD"
+        android:pathData="M30,42l24,15l24,-15v4l-24,15l-24,-15z" />
+    <path
+        android:fillColor="#47D1A6"
+        android:pathData="M67,56h15c1.66,0 3,1.34 3,3v14c0,1.66 -1.34,3 -3,3H67c-1.66,0 -3,-1.34 -3,-3V59c0,-1.66 1.34,-3 3,-3z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M68,61h13v2H68zM68,65h5v4H68zM75,65h6v4H75z" />
+</vector>

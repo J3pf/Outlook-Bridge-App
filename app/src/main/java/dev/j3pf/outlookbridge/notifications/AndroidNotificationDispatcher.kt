@@ -44,7 +44,7 @@ class AndroidNotificationDispatcher(
             .ifEmpty { localizedString(R.string.notif_open_to_view) }
         val bigText = entry.body.takeIf { it.isNotBlank() } ?: entry.bodyPreview
         val builder = NotificationCompat.Builder(appContext, NotificationChannels.MAIL_ALERTS)
-            .setSmallIcon(android.R.drawable.ic_dialog_email)
+            .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(title)
             .setContentText(content)
             .setStyle(NotificationCompat.BigTextStyle().bigText(bigText))
@@ -56,7 +56,7 @@ class AndroidNotificationDispatcher(
 
         if (hidePreviewOnLockScreen) {
             val publicVersion = NotificationCompat.Builder(appContext, NotificationChannels.MAIL_ALERTS)
-                .setSmallIcon(android.R.drawable.ic_dialog_email)
+                .setSmallIcon(R.drawable.ic_notification)
                 .setContentTitle(localizedString(R.string.notif_new_mail_title))
                 .setContentText(localizedString(R.string.notif_public_new_mail_text, appName()))
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
@@ -87,7 +87,7 @@ class AndroidNotificationDispatcher(
         }
         val text = error ?: localizedString(R.string.notif_calendar_counts, updatedCount, deletedCount)
         val notification = NotificationCompat.Builder(appContext, NotificationChannels.CALENDAR_SYNC)
-            .setSmallIcon(android.R.drawable.ic_dialog_email)
+            .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(title)
             .setContentText(text)
             .setCategory(NotificationCompat.CATEGORY_STATUS)
@@ -107,7 +107,7 @@ class AndroidNotificationDispatcher(
     fun buildRelayStatusNotification(statusText: String): Notification {
         ensureChannels()
         return NotificationCompat.Builder(appContext, NotificationChannels.RELAY_STATUS)
-            .setSmallIcon(android.R.drawable.ic_dialog_email)
+            .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(appName())
             .setContentText(statusText.trim().ifEmpty { localizedString(R.string.notif_relay_running_default) })
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
@@ -130,7 +130,7 @@ class AndroidNotificationDispatcher(
             localizedString(R.string.notif_connection_failed_body_detail, attempts, it)
         } ?: localizedString(R.string.notif_connection_failed_body, attempts)
         val notification = NotificationCompat.Builder(appContext, NotificationChannels.RELAY_STATUS)
-            .setSmallIcon(android.R.drawable.ic_dialog_email)
+            .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(localizedString(R.string.notif_connection_failed_title))
             .setContentText(body)
             .setCategory(NotificationCompat.CATEGORY_STATUS)

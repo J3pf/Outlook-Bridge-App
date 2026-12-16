@@ -5,6 +5,7 @@ import android.app.Application
 import android.app.Notification
 import android.app.NotificationManager
 import android.content.Context
+import android.content.pm.PackageManager
 import androidx.core.app.NotificationCompat
 import dev.j3pf.outlookbridge.domain.model.NotificationOutboxEntry
 import dev.j3pf.outlookbridge.domain.model.NotificationOutboxStatus
@@ -198,6 +199,12 @@ class AndroidNotificationDispatcherTest {
 
         dispatcher.dismissConnectionFailureAlert()
         assertNull(manager.getNotification(DeterministicNotificationId.CONNECTION_ALERT_NOTIFICATION_ID))
+    }
+
+    @Test
+    fun `manifest declares non-zero launcher icon resources`() {
+        val appInfo = context.packageManager.getApplicationInfo(context.packageName, PackageManager.GET_META_DATA)
+        assertTrue("Expected non-zero launcher icon", appInfo.icon != 0)
     }
 
     @Test

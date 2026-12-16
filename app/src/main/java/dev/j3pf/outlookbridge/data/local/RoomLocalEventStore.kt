@@ -16,12 +16,14 @@ import dev.j3pf.outlookbridge.domain.model.RelayEvent
 import dev.j3pf.outlookbridge.domain.model.RelayEventPayload
 import dev.j3pf.outlookbridge.domain.model.RelayEventType
 import dev.j3pf.outlookbridge.domain.rules.DeterministicNotificationId
+import dev.j3pf.outlookbridge.domain.rules.RelayTimestampParser
 import dev.j3pf.outlookbridge.domain.ports.CalendarDeleteSyncInput
 import dev.j3pf.outlookbridge.domain.ports.CalendarUpsertSyncInput
 import dev.j3pf.outlookbridge.domain.ports.EventApplyResult
 import dev.j3pf.outlookbridge.domain.ports.LocalEventStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import java.time.Instant
 
 class RoomLocalEventStore(
     private val database: OutlookBridgeDatabase,
@@ -169,8 +171,19 @@ class RoomLocalEventStore(
         }
     }
 
-    override fun observeRecentMail(limit: Int): Flow<List<MailMessage>> =
-        mailMessages.observeRecent(limit.coerceAtLeast(0)).map { rows -> rows.map(MailMessageEntity::toDomain) }
+    override fun observeRecentMail(limit: Int): Flow<List<MailMessage>> {
+        val safeLimit = limit.coerceAtLeast(0)
+        val fetchLimit = if (safeLimit == 0) 0 else maxOf(safeLimit, 500)
+        return mailMessages.observeRecent(fetchLimit).map { rows ->
+            rows.map(MailMessageEntity::toDomain)
+                .sortedWith(
+                    compareByDescending<MailMessage> {
+                        RelayTimestampParser.parseInstantOrNull(it.receivedTime) ?: Instant.EPOCH
+                    }.thenByDescending { it.seq },
+                )
+                .take(safeLimit)
+        }
+    }
 
     override fun observeMailById(eventId: String): Flow<MailMessage?> =
         mailMessages.observeByEventId(eventId).map { it?.toDomain() }

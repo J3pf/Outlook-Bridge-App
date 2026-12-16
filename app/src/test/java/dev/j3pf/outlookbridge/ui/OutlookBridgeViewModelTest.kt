@@ -180,6 +180,29 @@ class OutlookBridgeViewModelTest {
     }
 
     @Test
+    fun `treat Relay Z as local time defaults true and persists toggle with calendar snapshot refresh`() = runTest {
+        advanceUntilIdle()
+        assertTrue(viewModel.uiState.value.treatRelayZAsLocalTime)
+        assertTrue(settingsStore.getSettings().treatRelayZAsLocalTime)
+
+        calendarAdapter.targetResult = CalendarTargetResult.Ready(
+            CalendarTarget(1L, "Outlook Bridge", "OutlookBridgeLocal", "LOCAL", true, true),
+        )
+        viewModel.toggleTreatRelayZAsLocalTime(false)
+        withContext(Dispatchers.Default) {
+            withTimeout(2_000) {
+                while (apiClient.calendarSnapshotCalls < 1) {
+                    kotlinx.coroutines.delay(10)
+                }
+            }
+        }
+
+        assertFalse(viewModel.uiState.value.treatRelayZAsLocalTime)
+        assertFalse(settingsStore.getSettings().treatRelayZAsLocalTime)
+        assertEquals(1, apiClient.calendarSnapshotCalls)
+    }
+
+    @Test
     fun `saving connection config stores token and schedules periodic sync without starting service`() = runTest {
         viewModel.onRelayUrlChanged("https://relay.example.com/")
         viewModel.onTokenInputChanged("replacement-token")
@@ -292,8 +315,12 @@ class OutlookBridgeViewModelTest {
 
         override suspend fun checkHealth(baseUrl: String) = healthResult
         override suspend fun fetchEvents(baseUrl: String, token: String, sinceSeq: Long, limit: Int) = eventsResult
-        override suspend fun fetchCalendarSnapshot(baseUrl: String, token: String, includeDeleted: Boolean) =
-            RelayCallResult.Success(CalendarSnapshot(emptyList(), 0L))
+        var calendarSnapshotCalls = 0
+
+        override suspend fun fetchCalendarSnapshot(baseUrl: String, token: String, includeDeleted: Boolean): RelayCallResult<CalendarSnapshot> {
+            calendarSnapshotCalls++
+            return RelayCallResult.Success(CalendarSnapshot(emptyList(), 0L))
+        }
         override suspend fun postAck(baseUrl: String, token: String, deviceId: String, lastAckSeq: Long) =
             RelayCallResult.Success(AckReceipt(true, lastAckSeq))
     }
@@ -302,9 +329,9 @@ class OutlookBridgeViewModelTest {
         var listResult: CalendarListResult = CalendarListResult.Success(
             listOf(CalendarTarget(1L, "Outlook Bridge", "OutlookBridgeLocal", "LOCAL", true, true)),
         )
+        var targetResult: CalendarTargetResult = CalendarTargetResult.SelectionRequired("Pick a calendar", emptyList())
         override suspend fun listWritableCalendars() = listResult
-        override suspend fun ensureOrCreateTargetCalendar(preferredCalendarId: Long?) =
-            CalendarTargetResult.SelectionRequired("Pick a calendar", emptyList())
+        override suspend fun ensureOrCreateTargetCalendar(preferredCalendarId: Long?) = targetResult
         override suspend fun applyCalendarEvent(target: CalendarTarget, input: CalendarUpsertSyncInput) =
             CalendarApplyOutcome.Inserted(1L)
         override suspend fun deleteCalendarEvent(target: CalendarTarget, input: CalendarDeleteSyncInput) =
@@ -363,6 +390,9 @@ class OutlookBridgeViewModelTest {
         }
         override suspend fun updatePreferredLanguage(languageTag: String) {
             flow.value = flow.value.copy(preferredLanguage = languageTag)
+        }
+        override suspend fun updateTreatRelayZAsLocalTime(enabled: Boolean) {
+            flow.value = flow.value.copy(treatRelayZAsLocalTime = enabled)
         }
         override suspend fun recordConnectionFailure(): Int {
             val failures = flow.value.consecutiveFailures + 1

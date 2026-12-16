@@ -76,6 +76,7 @@ class OutlookBridgeViewModel(
                         mailNotificationsEnabled = settings.mailNotificationsEnabled,
                         calendarSyncEnabled = settings.calendarSyncEnabled,
                         hidePreviewOnLockScreen = settings.hidePreviewOnLockScreen,
+                        treatRelayZAsLocalTime = settings.treatRelayZAsLocalTime,
                         preferredLanguage = settings.preferredLanguage,
                         selectedCalendarId = settings.selectedCalendarId,
                         recentMail = mail,
@@ -260,6 +261,14 @@ class OutlookBridgeViewModel(
         viewModelScope.launch {
             val s = settingsStore.getSettings()
             settingsStore.updateNotificationPrefs(s.mailNotificationsEnabled, s.calendarSyncEnabled, hide)
+        }
+    }
+
+    fun toggleTreatRelayZAsLocalTime(enabled: Boolean) {
+        _uiState.update { it.copy(treatRelayZAsLocalTime = enabled) }
+        viewModelScope.launch {
+            settingsStore.updateTreatRelayZAsLocalTime(enabled)
+            syncCoordinator.refreshNow(triggerCalendarSnapshot = true)
         }
     }
 

@@ -22,9 +22,26 @@ import androidx.compose.ui.unit.dp
 import dev.j3pf.outlookbridge.R
 import dev.j3pf.outlookbridge.domain.model.ConnectionState
 import dev.j3pf.outlookbridge.domain.model.MailMessage
+import dev.j3pf.outlookbridge.domain.rules.RelayTimestampParser
 import dev.j3pf.outlookbridge.ui.MainUiState
 import dev.j3pf.outlookbridge.ui.appStr
 import dev.j3pf.outlookbridge.ui.labelRes
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.format.FormatStyle
+import java.util.Locale
+
+internal fun formatRelayTimestamp(
+    raw: String,
+    treatZAsLocal: Boolean,
+    preferredLanguage: String,
+): String {
+    val instant = RelayTimestampParser.parseInstantOrNull(raw, treatZAsLocal) ?: return raw
+    return DateTimeFormatter.ofLocalizedDateTime(FormatStyle.MEDIUM, FormatStyle.SHORT)
+        .withLocale(Locale.forLanguageTag(preferredLanguage))
+        .withZone(ZoneId.systemDefault())
+        .format(instant)
+}
 
 @Composable
 fun MailInboxScreen(
@@ -38,6 +55,8 @@ fun MailInboxScreen(
     if (selectedMail != null) {
         MailDetailView(
             mail = selectedMail,
+            treatZAsLocal = state.treatRelayZAsLocalTime,
+            preferredLanguage = state.preferredLanguage,
             onBack = onCloseMailDetail,
             modifier = modifier,
         )
@@ -101,7 +120,14 @@ fun MailInboxScreen(
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            Text(mail.receivedTime, style = MaterialTheme.typography.labelSmall)
+                            Text(
+                                formatRelayTimestamp(
+                                    mail.receivedTime,
+                                    state.treatRelayZAsLocalTime,
+                                    state.preferredLanguage,
+                                ),
+                                style = MaterialTheme.typography.labelSmall,
+                            )
                         }
                     }
                 }
@@ -113,6 +139,8 @@ fun MailInboxScreen(
 @Composable
 private fun MailDetailView(
     mail: MailMessage,
+    treatZAsLocal: Boolean,
+    preferredLanguage: String,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -138,7 +166,13 @@ private fun MailDetailView(
             ),
             style = MaterialTheme.typography.bodyMedium,
         )
-        Text(appStr(R.string.inbox_received, mail.receivedTime), style = MaterialTheme.typography.bodySmall)
+        Text(
+            appStr(
+                R.string.inbox_received,
+                formatRelayTimestamp(mail.receivedTime, treatZAsLocal, preferredLanguage),
+            ),
+            style = MaterialTheme.typography.bodySmall,
+        )
         Text(appStr(R.string.inbox_folder_seq, mail.folderName, mail.seq), style = MaterialTheme.typography.bodySmall)
         Card(modifier = Modifier.fillMaxWidth()) {
             Text(

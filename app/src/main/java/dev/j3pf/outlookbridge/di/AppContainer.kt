@@ -31,10 +31,15 @@ class AppContainer(context: Context) {
     var currentLanguageTag: String = AppLocale.SPANISH
         private set
 
+    @Volatile
+    var currentTreatRelayZAsLocal: Boolean = true
+        private set
+
     init {
         languageScope.launch {
             settingsStore.settings.collect { settings ->
                 currentLanguageTag = AppLocale.normalize(settings.preferredLanguage)
+                currentTreatRelayZAsLocal = settings.treatRelayZAsLocalTime
             }
         }
     }
@@ -84,6 +89,7 @@ class AppContainer(context: Context) {
             appContext,
             RoomCalendarMappingStore(calendarMappingRepository),
             languageProvider = { currentLanguageTag },
+            treatZAsLocalProvider = { currentTreatRelayZAsLocal },
         )
     }
 

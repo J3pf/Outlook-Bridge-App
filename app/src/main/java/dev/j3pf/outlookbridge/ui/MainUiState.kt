@@ -48,6 +48,7 @@ data class MainUiState(
     val mailNotificationsEnabled: Boolean = true,
     val calendarSyncEnabled: Boolean = true,
     val hidePreviewOnLockScreen: Boolean = false,
+    val treatRelayZAsLocalTime: Boolean = true,
     val permissionStatus: PermissionStatus = PermissionStatus(false, false, false),
     val availableCalendars: List<CalendarTarget> = emptyList(),
     val selectedCalendarId: Long? = null,

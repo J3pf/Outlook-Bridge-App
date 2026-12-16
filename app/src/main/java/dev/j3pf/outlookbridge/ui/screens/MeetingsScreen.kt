@@ -35,9 +35,17 @@ fun MeetingsScreen(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Text(appStr(R.string.meetings_title), style = MaterialTheme.typography.headlineSmall)
+            Text(
+                appStr(R.string.meetings_title),
+                style = MaterialTheme.typography.headlineSmall,
+                modifier = Modifier.weight(1f).padding(end = 8.dp),
+            )
             OutlinedButton(onClick = onRefreshNow, enabled = !state.isRefreshing) {
-                Text(appStr(if (state.isRefreshing) R.string.action_syncing else R.string.action_refresh))
+                Text(
+                    appStr(if (state.isRefreshing) R.string.action_syncing else R.string.action_refresh),
+                    maxLines = 1,
+                    softWrap = false,
+                )
             }
         }
 
@@ -60,10 +68,17 @@ fun MeetingsScreen(
                                 meeting.subject.ifBlank { meeting.calendarKey },
                                 style = MaterialTheme.typography.titleMedium,
                             )
-                            Text(
-                                "${meeting.startUtc} → ${meeting.endUtc}",
-                                style = MaterialTheme.typography.bodySmall,
+                            val start = formatRelayTimestamp(
+                                meeting.startUtc,
+                                state.treatRelayZAsLocalTime,
+                                state.preferredLanguage,
                             )
+                            val end = formatRelayTimestamp(
+                                meeting.endUtc,
+                                state.treatRelayZAsLocalTime,
+                                state.preferredLanguage,
+                            )
+                            Text("$start → $end", style = MaterialTheme.typography.bodySmall)
                             meeting.location?.takeIf { it.isNotBlank() }?.let { loc ->
                                 Text(appStr(R.string.meetings_location, loc), style = MaterialTheme.typography.bodySmall)
                             }

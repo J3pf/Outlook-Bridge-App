@@ -36,6 +36,7 @@ class AndroidCalendarSyncAdapter(
     private val context: Context,
     private val mappingStore: CalendarMappingStore,
     private val languageProvider: () -> String = { AppLocale.SPANISH },
+    private val treatZAsLocalProvider: () -> Boolean = { false },
 ) : CalendarSyncAdapter {
     private val resolver: ContentResolver
         get() = context.contentResolver
@@ -197,7 +198,7 @@ class AndroidCalendarSyncAdapter(
     ): CalendarApplyOutcome {
         if (!hasCalendarPermissions()) return CalendarApplyOutcome.PermissionDenied
         if (!target.isWritable) return CalendarApplyOutcome.ProviderError(localizedError(R.string.cal_err_not_writable))
-        val values = CalendarFieldMapper.map(input.payload)
+        val values = CalendarFieldMapper.map(input.payload, interpretZAsLocalTime = treatZAsLocalProvider())
         val existingMapping = mappingStore.get(input.payload.calendarKey)
         if (existingMapping != null && input.seq < existingMapping.updatedSeq) {
             return CalendarApplyOutcome.Unchanged(existingMapping.androidEventId ?: 0L)

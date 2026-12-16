@@ -38,6 +38,7 @@ fun SetupScreen(
     onToggleMailNotifications: (Boolean) -> Unit,
     onToggleCalendarSync: (Boolean) -> Unit,
     onToggleHideLockScreenPreview: (Boolean) -> Unit,
+    onToggleTreatRelayZAsLocalTime: (Boolean) -> Unit,
     onRefreshCalendars: () -> Unit,
     onSelectCalendar: (CalendarTarget) -> Unit,
     onSelectLanguage: (String) -> Unit,
@@ -139,6 +140,12 @@ fun SetupScreen(
             ) {
                 Text(appStr(R.string.setup_delivery_card_title), style = MaterialTheme.typography.titleMedium)
                 Text(appStr(R.string.setup_periodic_sync_hint), style = MaterialTheme.typography.bodySmall)
+                SwitchRow(
+                    title = appStr(R.string.setup_treat_z_as_local_label),
+                    checked = state.treatRelayZAsLocalTime,
+                    onCheckedChange = onToggleTreatRelayZAsLocalTime,
+                )
+                Text(appStr(R.string.setup_treat_z_as_local_hint), style = MaterialTheme.typography.bodySmall)
                 SwitchRow(
                     title = appStr(R.string.setup_bg_service_label),
                     checked = state.backgroundServiceEnabled,

@@ -262,6 +262,22 @@ class RoomLocalEventStoreTest {
         }
     }
 
+    @Test
+    fun `observeRecentMail orders messages by receivedTime descending rather than seq descending`() = runBlocking {
+        val store = newStore()
+        store.applyEventsAtomically(
+            listOf(
+                mailEvent(seq = 8L, eventId = "evt-old", dedupeKey = "d-old", receivedTime = "2026-12-16T07:39:20Z"),
+                mailEvent(seq = 9L, eventId = "evt-newest", dedupeKey = "d-newest", receivedTime = "2026-12-16T08:39:31Z"),
+                mailEvent(seq = 10L, eventId = "evt-middle", dedupeKey = "d-middle", receivedTime = "2026-12-16T08:37:33Z"),
+            ),
+            advanceCursor = true,
+        )
+
+        val ordered = store.observeRecentMail(10).first()
+        assertEquals(listOf("evt-newest", "evt-middle", "evt-old"), ordered.map { it.eventId })
+    }
+
     private fun newStore(): LocalEventStore = RoomLocalEventStore(database())
 
     private fun database(): OutlookBridgeDatabase {
@@ -289,6 +305,7 @@ class RoomLocalEventStoreTest {
         dedupeKey: String,
         senderName: String = "Sender",
         senderEmail: String = "sender@example.test",
+        receivedTime: String = "2026-01-01T09:59:00Z",
     ) = RelayEvent(
         seq = seq,
         eventId = eventId,
@@ -303,7 +320,7 @@ class RoomLocalEventStoreTest {
             subject = "Subject",
             senderName = senderName,
             senderEmailAddress = senderEmail,
-            receivedTime = "2026-01-01T09:59:00Z",
+            receivedTime = receivedTime,
             unread = true,
             importance = 1,
             attachmentsCount = 2,

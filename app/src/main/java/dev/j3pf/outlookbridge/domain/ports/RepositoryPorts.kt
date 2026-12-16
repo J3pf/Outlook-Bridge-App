@@ -91,6 +91,7 @@ interface SettingsStore {
         hideLockScreenPreview: Boolean,
     )
     suspend fun updatePreferredLanguage(languageTag: String) = Unit
+    suspend fun updateTreatRelayZAsLocalTime(enabled: Boolean) = Unit
     suspend fun recordConnectionFailure(): Int = 0
     suspend fun resetConnectionFailures() = Unit
 }

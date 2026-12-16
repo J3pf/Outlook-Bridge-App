@@ -1,15 +1,21 @@
 package dev.j3pf.outlookbridge.ui
 
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.isToggleable
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import dev.j3pf.outlookbridge.domain.model.CalendarMapping
 import dev.j3pf.outlookbridge.domain.model.ConnectionState
 import dev.j3pf.outlookbridge.domain.model.MailMessage
 import dev.j3pf.outlookbridge.domain.model.PermissionStatus
 import dev.j3pf.outlookbridge.domain.model.SyncDiagnostics
+import dev.j3pf.outlookbridge.ui.screens.formatRelayTimestamp
 import dev.j3pf.outlookbridge.ui.theme.OutlookBridgeTheme
+import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -24,6 +30,7 @@ class OutlookBridgeScreensTest {
     @Test
     fun `four screens display setup inbox meetings and diagnostics without leaking tokens`() {
         var currentTab = AppTab.SETUP
+        var localTimeToggle: Boolean? = null
         val sampleMail = MailMessage(
             eventId = "m1",
             dedupeKey = "entry:1",
@@ -91,6 +98,7 @@ class OutlookBridgeScreensTest {
                     onToggleMailNotifications = {},
                     onToggleCalendarSync = {},
                     onToggleHideLockScreenPreview = {},
+                    onToggleTreatRelayZAsLocalTime = { localTimeToggle = it },
                     onRefreshCalendars = {},
                     onSelectCalendar = {},
                     onRequestNotificationPermission = {},
@@ -105,6 +113,9 @@ class OutlookBridgeScreensTest {
         composeRule.onNodeWithText("Configuración y conexión").assertIsDisplayed()
         composeRule.onNodeWithText("Probar conexión (/v1/healthz)").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("Validar token (/v1/mobile/events)").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Ajustar horas …Z del Relay a hora local").performScrollTo().assertIsDisplayed()
+        composeRule.onAllNodes(isToggleable()).get(0).assertIsOn().performClick()
+        assertEquals(false, localTimeToggle)
     }
 
     @Test
@@ -144,6 +155,7 @@ class OutlookBridgeScreensTest {
                     onToggleMailNotifications = {},
                     onToggleCalendarSync = {},
                     onToggleHideLockScreenPreview = {},
+                    onToggleTreatRelayZAsLocalTime = {},
                     onRefreshCalendars = {},
                     onSelectCalendar = {},
                     onRequestNotificationPermission = {},
@@ -227,6 +239,7 @@ class OutlookBridgeScreensTest {
                     onToggleMailNotifications = {},
                     onToggleCalendarSync = {},
                     onToggleHideLockScreenPreview = {},
+                    onToggleTreatRelayZAsLocalTime = {},
                     onRefreshCalendars = {},
                     onSelectCalendar = {},
                     onRequestNotificationPermission = {},
@@ -240,6 +253,109 @@ class OutlookBridgeScreensTest {
 
         composeRule.onNodeWithText("Budget Signoff").assertIsDisplayed()
         composeRule.onNodeWithText("Caché sin conexión (Desconectado). Mostrando mensajes guardados localmente.").assertIsDisplayed()
+    }
+
+    @Test
+    fun `parseable mail and meeting timestamps render in local format without raw Z values`() {
+        val mail = MailMessage(
+            eventId = "timestamp-mail",
+            dedupeKey = "timestamp-mail",
+            seq = 1L,
+            senderName = "Alice",
+            senderEmailAddress = "alice@example.com",
+            subject = "Timestamp Check",
+            receivedTime = "2026-12-15T10:00:00Z",
+            bodyPreview = "Preview",
+            body = "Body",
+            unread = false,
+            importance = 0,
+            attachmentsCount = 0,
+            conversationId = "conversation",
+            folderName = "Inbox",
+        )
+        val meeting = CalendarMapping(
+            calendarKey = "timestamp-meeting",
+            androidEventId = 1L,
+            contentHash = "hash",
+            updatedSeq = 2L,
+            deleted = false,
+            subject = "Timestamp Meeting",
+            startUtc = "2026-12-15T15:00:00Z",
+            endUtc = "2026-12-15T16:00:00Z",
+        )
+        val state = mutableStateOf(
+            MainUiState(
+                selectedTab = AppTab.INBOX,
+                preferredLanguage = "es",
+                recentMail = listOf(mail),
+                syncedMeetings = listOf(meeting),
+                diagnostics = SyncDiagnostics(
+                    connectionState = ConnectionState.DISCONNECTED,
+                    serviceRunning = false,
+                    backgroundEnabled = false,
+                    helloLastSeq = null,
+                    localLastSeq = 1L,
+                    lastAckSeq = 1L,
+                    lastHeartbeatAt = null,
+                    lastEventAt = null,
+                    lastRestSyncAt = null,
+                    historyGapDetected = false,
+                    historyGapDetail = null,
+                    lastError = null,
+                    selectedCalendarName = null,
+                    selectedCalendarId = null,
+                ),
+            ),
+        )
+
+        composeRule.setContent {
+            OutlookBridgeTheme {
+                OutlookBridgeRootContent(
+                    state = state.value,
+                    onSelectTab = { tab -> state.value = state.value.copy(selectedTab = tab) },
+                    onRelayUrlChanged = {},
+                    onTokenInputChanged = {},
+                    onSaveConnectionConfig = {},
+                    onTestReachability = {},
+                    onValidateToken = {},
+                    onToggleBackgroundService = {},
+                    onToggleMailNotifications = {},
+                    onToggleCalendarSync = {},
+                    onToggleHideLockScreenPreview = {},
+                    onToggleTreatRelayZAsLocalTime = {},
+                    onRefreshCalendars = {},
+                    onSelectCalendar = {},
+                    onSelectLanguage = {},
+                    onRequestNotificationPermission = {},
+                    onRequestCalendarPermissions = {},
+                    onOpenMail = {},
+                    onCloseMailDetail = {},
+                    onRefreshNow = {},
+                )
+            }
+        }
+
+        val formattedMail = formatRelayTimestamp(mail.receivedTime, true, "es")
+        assertEquals(false, formattedMail == mail.receivedTime)
+        composeRule.onNodeWithText(formattedMail).assertIsDisplayed()
+        composeRule.onNodeWithText(mail.receivedTime).assertDoesNotExist()
+
+        composeRule.runOnIdle {
+            state.value = state.value.copy(selectedMail = mail)
+        }
+        composeRule.onNodeWithText("Recibido: $formattedMail").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText(mail.receivedTime).assertDoesNotExist()
+
+        composeRule.runOnIdle {
+            state.value = state.value.copy(selectedTab = AppTab.MEETINGS, selectedMail = null)
+        }
+        val formattedMeetingStart = formatRelayTimestamp(meeting.startUtc, true, "es")
+        val formattedMeetingEnd = formatRelayTimestamp(meeting.endUtc, true, "es")
+        val formattedMeeting = "$formattedMeetingStart → $formattedMeetingEnd"
+        assertEquals(false, formattedMeeting.contains(meeting.startUtc) || formattedMeeting.contains(meeting.endUtc))
+        composeRule.onNodeWithText(formattedMeeting).assertIsDisplayed()
+        composeRule.onNodeWithText(meeting.startUtc).assertDoesNotExist()
+        composeRule.onNodeWithText(meeting.endUtc).assertDoesNotExist()
     }
 
     @Test
@@ -279,6 +395,7 @@ class OutlookBridgeScreensTest {
                     onToggleMailNotifications = {},
                     onToggleCalendarSync = {},
                     onToggleHideLockScreenPreview = {},
+                    onToggleTreatRelayZAsLocalTime = {},
                     onSelectLanguage = {},
                     onRefreshCalendars = {},
                     onSelectCalendar = {},
@@ -318,6 +435,7 @@ class OutlookBridgeScreensTest {
                     onToggleMailNotifications = {},
                     onToggleCalendarSync = {},
                     onToggleHideLockScreenPreview = {},
+                    onToggleTreatRelayZAsLocalTime = {},
                     onRefreshCalendars = {},
                     onSelectCalendar = {},
                     onRequestNotificationPermission = {},

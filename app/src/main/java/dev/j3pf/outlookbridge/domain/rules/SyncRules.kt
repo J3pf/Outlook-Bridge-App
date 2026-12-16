@@ -3,6 +3,10 @@ package dev.j3pf.outlookbridge.domain.rules
 import dev.j3pf.outlookbridge.domain.model.EventsPage
 import java.net.URI
 import java.security.MessageDigest
+import java.time.Instant
+import java.time.LocalDateTime
+import java.time.OffsetDateTime
+import java.time.ZoneId
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToLong
@@ -164,5 +168,24 @@ object DeterministicNotificationId {
             (digest[3].toInt() and 0xFF)
         // Always >= 10_000, keeping notification IDs strictly disjoint from reserved service/summary/alert IDs (1001..1003).
         return (raw % 1_000_000_000) + 10_000
+    }
+}
+
+object RelayTimestampParser {
+    fun parseInstantOrNull(
+        raw: String,
+        interpretZAsLocalWallClock: Boolean = false,
+        localZone: ZoneId = ZoneId.systemDefault(),
+    ): Instant? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        if (interpretZAsLocalWallClock && trimmed.endsWith("Z", ignoreCase = true)) {
+            val withoutZ = trimmed.dropLast(1)
+            runCatching {
+                return LocalDateTime.parse(withoutZ).atZone(localZone).toInstant()
+            }
+        }
+        return runCatching { Instant.parse(trimmed) }.getOrNull()
+            ?: runCatching { OffsetDateTime.parse(trimmed).toInstant() }.getOrNull()
     }
 }

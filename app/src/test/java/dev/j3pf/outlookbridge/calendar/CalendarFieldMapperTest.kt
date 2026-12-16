@@ -149,6 +149,39 @@ class CalendarFieldMapperTest {
         )
     }
 
+    @Test
+    fun interpretsZAsLocalWallClockForTimedEventsWhenEnabledWhileKeepingAllDayUtc() {
+        val bogota = java.time.ZoneId.of("America/Bogota")
+        val timedPayload = upsert(
+            startUtc = "2026-12-16T14:00:00.000Z",
+            endUtc = "2026-12-16T16:00:00.000Z",
+            allDay = false,
+        )
+
+        val compensated = CalendarFieldMapper.map(
+            timedPayload,
+            interpretZAsLocalTime = true,
+            localZone = bogota,
+        )
+        assertEquals(Instant.parse("2026-12-16T19:00:00Z").toEpochMilli(), compensated.startMillis)
+        assertEquals(Instant.parse("2026-12-16T21:00:00Z").toEpochMilli(), compensated.endMillis)
+        assertEquals("America/Bogota", compensated.eventTimeZone)
+
+        val allDayPayload = upsert(
+            startUtc = "2026-12-16T00:00:00.000Z",
+            endUtc = "2026-12-17T00:00:00.000Z",
+            allDay = true,
+        )
+        val allDayCompensated = CalendarFieldMapper.map(
+            allDayPayload,
+            interpretZAsLocalTime = true,
+            localZone = bogota,
+        )
+        assertEquals(Instant.parse("2026-12-16T00:00:00Z").toEpochMilli(), allDayCompensated.startMillis)
+        assertEquals(Instant.parse("2026-12-17T00:00:00Z").toEpochMilli(), allDayCompensated.endMillis)
+        assertEquals("UTC", allDayCompensated.eventTimeZone)
+    }
+
     private fun upsert(
         startUtc: String = "2025-03-09T12:30:00Z",
         endUtc: String = "2025-03-09T13:30:00Z",
