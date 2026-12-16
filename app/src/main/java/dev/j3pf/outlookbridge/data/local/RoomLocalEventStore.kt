@@ -5,24 +5,42 @@ import dev.j3pf.outlookbridge.data.local.db.CalendarMappingEntity
 import dev.j3pf.outlookbridge.data.local.db.MailMessageEntity
 import dev.j3pf.outlookbridge.data.local.db.NotificationOutboxEntity
 import dev.j3pf.outlookbridge.data.local.db.OutlookBridgeDatabase
+import dev.j3pf.outlookbridge.data.local.db.PendingMarkReadEntity
 import dev.j3pf.outlookbridge.data.local.db.SeenEventEntity
 import dev.j3pf.outlookbridge.data.local.db.SyncStateEntity
 import dev.j3pf.outlookbridge.domain.model.CalendarMapping
 import dev.j3pf.outlookbridge.domain.model.LocalDiagnosticsSnapshot
+import dev.j3pf.outlookbridge.domain.model.MailAttachment
+import dev.j3pf.outlookbridge.domain.model.MailItem
 import dev.j3pf.outlookbridge.domain.model.MailMessage
 import dev.j3pf.outlookbridge.domain.model.NotificationOutboxEntry
 import dev.j3pf.outlookbridge.domain.model.NotificationOutboxStatus
 import dev.j3pf.outlookbridge.domain.model.RelayEvent
 import dev.j3pf.outlookbridge.domain.model.RelayEventPayload
 import dev.j3pf.outlookbridge.domain.model.RelayEventType
-import dev.j3pf.outlookbridge.domain.rules.DeterministicNotificationId
-import dev.j3pf.outlookbridge.domain.rules.RelayTimestampParser
 import dev.j3pf.outlookbridge.domain.ports.CalendarDeleteSyncInput
 import dev.j3pf.outlookbridge.domain.ports.CalendarUpsertSyncInput
 import dev.j3pf.outlookbridge.domain.ports.EventApplyResult
 import dev.j3pf.outlookbridge.domain.ports.LocalEventStore
+import dev.j3pf.outlookbridge.domain.ports.MarkMailReadOutcome
+import dev.j3pf.outlookbridge.domain.ports.PendingMarkReadAction
+import dev.j3pf.outlookbridge.domain.rules.NotificationIdGenerator
+import dev.j3pf.outlookbridge.domain.rules.RelayTimestampParser
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
 import java.time.Instant
 
 class RoomLocalEventStore(
@@ -30,6 +48,7 @@ class RoomLocalEventStore(
 ) : LocalEventStore {
     private val seenEvents get() = database.seenEventDao()
     private val mailMessages get() = database.mailMessageDao()
+    private val pendingMarkReads get() = database.pendingMarkReadDao()
     private val notificationOutbox get() = database.notificationOutboxDao()
     private val syncState get() = database.syncStateDao()
 
@@ -66,23 +85,42 @@ class RoomLocalEventStore(
             when (event.type) {
                 RelayEventType.MailReceived -> {
                     val payload = event.payload as? RelayEventPayload.MailReceived ?: return@forEach
-                    val mail = payload.toEntity(event)
-                    if (mailMessages.insert(mail) != -1L) {
+                    val mailKey = payload.mailKey.ifBlank { payload.entryId }
+                    val mail = payload.toEntity(event, mailKey)
+                    upsertMailEntity(mail)
+                    if (payload.isNew && payload.notify) {
                         val senderDisplay = payload.senderName.ifBlank { payload.senderEmailAddress }
                         val notification = NotificationOutboxEntity(
                             eventId = event.eventId,
-                            notificationId = DeterministicNotificationId.fromEventId(event.eventId),
+                            notificationId = NotificationIdGenerator.forMailKey(mailKey),
                             senderDisplay = senderDisplay,
                             subject = payload.subject,
                             bodyPreview = payload.bodyPreview,
                             body = payload.body,
                             receivedTime = payload.receivedTime,
                             status = NotificationOutboxStatus.PENDING.name,
+                            mailKey = mailKey,
                         )
                         if (notificationOutbox.insert(notification) != -1L) {
                             pendingNotifications += notification.toDomain()
                         }
                     }
+                }
+                RelayEventType.MailUpsert -> {
+                    val payload = event.payload as? RelayEventPayload.MailUpsert ?: return@forEach
+                    val mailKey = payload.mailKey.ifBlank { payload.entryId }
+                    if (mailKey.isBlank()) return@forEach
+                    val mail = payload.toEntity(event, mailKey)
+                    if (payload.deleted) {
+                        markMailDeleted(mail.mailKey, event, payload.entryId)
+                    } else {
+                        upsertMailEntity(mail)
+                    }
+                }
+                RelayEventType.MailDelete -> {
+                    val payload = event.payload as? RelayEventPayload.MailDelete ?: return@forEach
+                    val mailKey = payload.mailKey.ifBlank { payload.entryId.orEmpty() }
+                    if (mailKey.isNotBlank()) markMailDeleted(mailKey, event, payload.entryId)
                 }
                 RelayEventType.CalendarUpsert -> {
                     (event.payload as? RelayEventPayload.CalendarUpsert)?.let { payload ->
@@ -125,6 +163,67 @@ class RoomLocalEventStore(
             latestHeartbeatAt = state.lastHeartbeatAt,
             latestEventAt = state.lastEventAt,
         )
+    }
+
+    override suspend fun upsertMailSnapshot(items: List<MailItem>, lastSeq: Long?) {
+        database.withTransaction {
+            items.forEach { item ->
+                val existing = mailMessages.getByMailKey(item.mailKey)
+                upsertMailEntity(item.toEntity(existing))
+            }
+        }
+    }
+
+    override suspend fun markMailReadOptimistic(mailKey: String): MarkMailReadOutcome = database.withTransaction {
+        mailMessages.markRead(mailKey)
+        pendingMarkReads.upsert(
+            PendingMarkReadEntity(
+                mailKey = mailKey,
+                read = true,
+                queuedAt = Instant.now().toString(),
+            ),
+        )
+        MarkMailReadOutcome(
+            mailKey = mailKey,
+            notificationIdsToCancel = notificationOutbox.getNotificationIdsForMailKey(mailKey).distinct(),
+        )
+    }
+
+    override suspend fun reconcileMarkReadSuccess(mailKey: String, updatedSeq: Long?) {
+        database.withTransaction {
+            mailMessages.getByMailKey(mailKey)?.let { existing ->
+                mailMessages.upsert(
+                    existing.copy(
+                        unread = false,
+                        isNew = false,
+                        updatedSeq = maxOf(existing.updatedSeq, updatedSeq ?: existing.updatedSeq),
+                    ),
+                )
+            }
+            pendingMarkReads.remove(mailKey)
+        }
+    }
+
+    override suspend fun getPendingMarkReadActions(): List<PendingMarkReadAction> =
+        pendingMarkReads.getPending().map(PendingMarkReadEntity::toDomain)
+
+    override suspend fun incrementPendingMarkReadAttempt(mailKey: String, error: String?) {
+        pendingMarkReads.incrementAttempt(mailKey, error)
+    }
+
+    override suspend fun updateAttachmentState(mailKey: String, attachment: MailAttachment) {
+        database.withTransaction {
+            val existing = mailMessages.getByMailKey(mailKey) ?: return@withTransaction
+            val attachments = existing.attachmentsJson.decodeAttachments().toMutableList()
+            val index = attachments.indexOfFirst { it.attachmentId == attachment.attachmentId }
+            if (index >= 0) attachments[index] = attachment else attachments += attachment
+            mailMessages.upsert(
+                existing.copy(
+                    attachmentsJson = attachments.encodeAttachments(),
+                    attachmentsCount = attachments.size,
+                ),
+            )
+        }
     }
 
     override suspend fun getLastSeq(): Long = syncState.get()?.localLastSeq ?: 0L
@@ -185,8 +284,11 @@ class RoomLocalEventStore(
         }
     }
 
+    override fun observeMailByKey(mailKey: String): Flow<MailMessage?> =
+        mailMessages.observeByMailKey(mailKey).map { it?.toDomain() }
+
     override fun observeMailById(eventId: String): Flow<MailMessage?> =
-        mailMessages.observeByEventId(eventId).map { it?.toDomain() }
+        mailMessages.observeByIdentifier(eventId).map { it?.toDomain() }
 
     override fun observeSyncedMeetings(): Flow<List<CalendarMapping>> =
         database.calendarMappingDao().observeActive().map { rows -> rows.map(CalendarMappingEntity::toDomain) }
@@ -201,14 +303,70 @@ class RoomLocalEventStore(
     override fun observeDiagnosticsSnapshot(): Flow<LocalDiagnosticsSnapshot> =
         syncState.observe().map { (it ?: SyncStateEntity()).toDiagnostics() }
 
+    private suspend fun upsertMailEntity(incoming: MailMessageEntity) {
+        val current = mailMessages.getByMailKey(incoming.mailKey)
+        if (current != null && incoming.updatedSeq < current.updatedSeq) return
+        if (current?.deleted == true && !incoming.deleted && incoming.updatedSeq <= current.updatedSeq) return
+        val pendingRead = pendingMarkReads.getByMailKey(incoming.mailKey)?.read == true
+        mailMessages.upsert(
+            if (pendingRead) incoming.copy(unread = false, isNew = false) else incoming,
+        )
+    }
+
+    private suspend fun markMailDeleted(mailKey: String, event: RelayEvent, entryId: String?) {
+        val current = mailMessages.getByMailKey(mailKey)
+        if (current != null) {
+            if (event.seq < current.updatedSeq) return
+            mailMessages.upsert(
+                current.copy(
+                    seq = maxOf(current.seq, event.seq),
+                    updatedSeq = maxOf(current.updatedSeq, event.seq),
+                    updatedAt = event.receivedAt,
+                    deleted = true,
+                ),
+            )
+            return
+        }
+        mailMessages.upsert(
+            MailMessageEntity(
+                mailKey = mailKey,
+                eventId = event.eventId,
+                dedupeKey = event.dedupeKey,
+                seq = event.seq,
+                entryId = entryId,
+                conversationId = null,
+                folderName = null,
+                senderName = null,
+                senderEmailAddress = null,
+                subject = "",
+                receivedTime = event.occurredAt,
+                bodyPreview = null,
+                body = null,
+                unread = false,
+                isNew = false,
+                importance = null,
+                attachmentsCount = 0,
+                attachmentsJson = "[]",
+                contentHash = "",
+                updatedSeq = event.seq,
+                updatedAt = event.receivedAt,
+                deleted = true,
+            ),
+        )
+    }
+
     private fun latestTimestamp(current: String?, candidate: String): String =
         if (current == null || candidate > current) candidate else current
 }
 
-private fun RelayEventPayload.MailReceived.toEntity(event: RelayEvent) = MailMessageEntity(
+private fun RelayEventPayload.MailReceived.toEntity(event: RelayEvent, mailKey: String) = MailMessageEntity(
+    mailKey = mailKey,
     eventId = event.eventId,
     dedupeKey = event.dedupeKey,
     seq = event.seq,
+    entryId = entryId,
+    conversationId = conversationId,
+    folderName = folderName,
     senderName = senderName,
     senderEmailAddress = senderEmailAddress,
     subject = subject,
@@ -216,27 +374,149 @@ private fun RelayEventPayload.MailReceived.toEntity(event: RelayEvent) = MailMes
     bodyPreview = bodyPreview,
     body = body,
     unread = unread,
+    isNew = isNew,
     importance = importance,
     attachmentsCount = attachmentsCount,
+    attachmentsJson = attachments.encodeAttachments(),
+    contentHash = contentHash.orEmpty(),
+    updatedSeq = updatedSeq ?: event.seq,
+    updatedAt = updatedAt ?: event.receivedAt,
+    deleted = false,
+)
+
+private fun RelayEventPayload.MailUpsert.toEntity(event: RelayEvent, mailKey: String) = MailMessageEntity(
+    mailKey = mailKey,
+    eventId = event.eventId,
+    dedupeKey = event.dedupeKey,
+    seq = event.seq,
+    entryId = entryId.ifBlank { null },
+    conversationId = conversationId.ifBlank { null },
+    folderName = folderName.ifBlank { null },
+    senderName = senderName.ifBlank { null },
+    senderEmailAddress = senderEmailAddress.ifBlank { null },
+    subject = subject,
+    receivedTime = receivedTime.ifBlank { event.occurredAt },
+    bodyPreview = bodyPreview.ifBlank { null },
+    body = body.ifBlank { null },
+    unread = unread,
+    isNew = isNew,
+    importance = importance,
+    attachmentsCount = attachmentsCount,
+    attachmentsJson = attachments.encodeAttachments(),
+    contentHash = contentHash.orEmpty(),
+    updatedSeq = updatedSeq ?: event.seq,
+    updatedAt = updatedAt ?: event.receivedAt,
+    deleted = deleted,
+)
+
+private fun MailItem.toEntity(existing: MailMessageEntity?) = MailMessageEntity(
+    mailKey = mailKey,
+    eventId = existing?.eventId ?: "snapshot:$mailKey",
+    dedupeKey = existing?.dedupeKey ?: "snapshot:$mailKey:$updatedSeq",
+    seq = existing?.seq ?: updatedSeq,
+    entryId = entryId,
     conversationId = conversationId,
     folderName = folderName,
+    senderName = senderName,
+    senderEmailAddress = senderEmailAddress,
+    subject = subject,
+    receivedTime = receivedTime,
+    bodyPreview = bodyPreview,
+    body = body,
+    unread = unread,
+    isNew = isNew,
+    importance = importance,
+    attachmentsCount = attachmentsCount,
+    attachmentsJson = attachments.encodeAttachments(),
+    contentHash = contentHash,
+    updatedSeq = updatedSeq,
+    updatedAt = updatedAt,
+    deleted = deleted,
 )
 
 private fun MailMessageEntity.toDomain() = MailMessage(
     eventId = eventId,
     dedupeKey = dedupeKey,
     seq = seq,
-    senderName = senderName,
-    senderEmailAddress = senderEmailAddress,
+    senderName = senderName.orEmpty(),
+    senderEmailAddress = senderEmailAddress.orEmpty(),
     subject = subject,
     receivedTime = receivedTime,
-    bodyPreview = bodyPreview,
-    body = body,
+    bodyPreview = bodyPreview.orEmpty(),
+    body = body.orEmpty(),
     unread = unread,
-    importance = importance,
+    importance = importance ?: 0,
     attachmentsCount = attachmentsCount,
-    conversationId = conversationId,
-    folderName = folderName,
+    conversationId = conversationId.orEmpty(),
+    folderName = folderName.orEmpty(),
+    mailKey = mailKey,
+    isNew = isNew,
+    deleted = deleted,
+    attachments = attachmentsJson.decodeAttachments(),
+    contentHash = contentHash,
+    updatedSeq = updatedSeq,
+    updatedAt = updatedAt,
+)
+
+private fun List<MailAttachment>.encodeAttachments(): String = buildJsonArray {
+    forEach { attachment ->
+        add(
+            buildJsonObject {
+                put("attachmentId", attachment.attachmentId)
+                put("fileName", attachment.fileName)
+                put("contentType", attachment.contentType)
+                put("sizeBytes", attachment.sizeBytes?.let(::kotlinxJsonPrimitive) ?: JsonNull)
+                put("index", attachment.index?.let(::kotlinxJsonPrimitive) ?: JsonNull)
+                put("isInline", attachment.isInline?.let(::kotlinxJsonPrimitive) ?: JsonNull)
+                put("downloadable", attachment.downloadable?.let(::kotlinxJsonPrimitive) ?: JsonNull)
+                put("cached", attachment.cached)
+                put("blobId", attachment.blobId?.let(::kotlinxJsonPrimitive) ?: JsonNull)
+            },
+        )
+    }
+}.toString()
+
+private fun String.decodeAttachments(): List<MailAttachment> = runCatching {
+    Json.parseToJsonElement(this).jsonArray.mapNotNull { value ->
+        val json = value.jsonObject
+        val attachmentId = json.stringValue("attachmentId") ?: return@mapNotNull null
+        MailAttachment(
+            attachmentId = attachmentId,
+            fileName = json.stringValue("fileName").orEmpty(),
+            contentType = json.stringValue("contentType").orEmpty(),
+            sizeBytes = json.longValue("sizeBytes"),
+            index = json.intValue("index"),
+            isInline = json.booleanValue("isInline"),
+            downloadable = json.booleanValue("downloadable"),
+            cached = json.booleanValue("cached") ?: false,
+            blobId = json.stringValue("blobId"),
+        )
+    }
+}.getOrDefault(emptyList())
+
+private fun JsonObject.stringValue(key: String): String? =
+    this[key]?.let { if (it == JsonNull) null else it.jsonPrimitive.contentOrNull }
+
+private fun JsonObject.longValue(key: String): Long? =
+    this[key]?.let { if (it == JsonNull) null else it.jsonPrimitive.longOrNull }
+
+private fun JsonObject.intValue(key: String): Int? =
+    this[key]?.let { if (it == JsonNull) null else it.jsonPrimitive.intOrNull }
+
+private fun JsonObject.booleanValue(key: String): Boolean? =
+    this[key]?.let { if (it == JsonNull) null else it.jsonPrimitive.booleanOrNull }
+
+private fun kotlinxJsonPrimitive(value: String) = kotlinx.serialization.json.JsonPrimitive(value)
+private fun kotlinxJsonPrimitive(value: Long) = kotlinx.serialization.json.JsonPrimitive(value)
+private fun kotlinxJsonPrimitive(value: Int) = kotlinx.serialization.json.JsonPrimitive(value)
+private fun kotlinxJsonPrimitive(value: Boolean) = kotlinx.serialization.json.JsonPrimitive(value)
+
+private fun PendingMarkReadEntity.toDomain() = PendingMarkReadAction(
+    mailKey = mailKey,
+    read = read,
+    queuedAt = queuedAt,
+    attempts = attempts,
+    lastError = lastError,
 )
 
 private fun NotificationOutboxEntity.toDomain() = NotificationOutboxEntry(

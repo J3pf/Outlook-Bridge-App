@@ -10,6 +10,8 @@ import dev.j3pf.outlookbridge.domain.model.LocalDiagnosticsSnapshot
 import dev.j3pf.outlookbridge.domain.model.AttachmentRequestResult
 import dev.j3pf.outlookbridge.domain.model.AttachmentStatusResult
 import dev.j3pf.outlookbridge.domain.model.DownloadedBlob
+import dev.j3pf.outlookbridge.domain.model.MailAttachment
+import dev.j3pf.outlookbridge.domain.model.MailItem
 import dev.j3pf.outlookbridge.domain.model.MailMessage
 import dev.j3pf.outlookbridge.domain.model.MailSnapshotPage
 import dev.j3pf.outlookbridge.domain.model.MarkReadResult
@@ -19,6 +21,7 @@ import dev.j3pf.outlookbridge.domain.model.RelayEventPayload
 import dev.j3pf.outlookbridge.domain.model.EventsPage
 import dev.j3pf.outlookbridge.domain.model.WsServerFrame
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
 import java.io.File
 
 sealed interface RelayError {
@@ -162,11 +165,32 @@ data class EventApplyResult(
     val latestEventAt: String?,
 )
 
+data class MarkMailReadOutcome(
+    val mailKey: String,
+    val notificationIdsToCancel: List<Int>,
+)
+
+data class PendingMarkReadAction(
+    val mailKey: String,
+    val read: Boolean,
+    val queuedAt: String,
+    val attempts: Int,
+    val lastError: String?,
+)
+
 interface LocalEventStore {
     suspend fun applyEventsAtomically(
         events: List<RelayEvent>,
         advanceCursor: Boolean,
     ): EventApplyResult
+
+    suspend fun upsertMailSnapshot(items: List<MailItem>, lastSeq: Long? = null) = Unit
+    suspend fun markMailReadOptimistic(mailKey: String): MarkMailReadOutcome =
+        MarkMailReadOutcome(mailKey, emptyList())
+    suspend fun reconcileMarkReadSuccess(mailKey: String, updatedSeq: Long?) = Unit
+    suspend fun getPendingMarkReadActions(): List<PendingMarkReadAction> = emptyList()
+    suspend fun incrementPendingMarkReadAttempt(mailKey: String, error: String?) = Unit
+    suspend fun updateAttachmentState(mailKey: String, attachment: MailAttachment) = Unit
 
     suspend fun getLastSeq(): Long
     suspend fun getLastAckSeq(): Long
@@ -183,6 +207,7 @@ interface LocalEventStore {
     )
 
     fun observeRecentMail(limit: Int = 100): Flow<List<MailMessage>>
+    fun observeMailByKey(mailKey: String): Flow<MailMessage?> = flowOf(null)
     fun observeMailById(eventId: String): Flow<MailMessage?>
     fun observeSyncedMeetings(): Flow<List<CalendarMapping>>
     suspend fun getPendingNotificationOutbox(): List<NotificationOutboxEntry>

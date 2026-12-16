@@ -24,16 +24,49 @@ interface SeenEventDao {
 
 @Dao
 interface MailMessageDao {
-    @Insert(onConflict = OnConflictStrategy.IGNORE)
-    suspend fun insert(entity: MailMessageEntity): Long
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: MailMessageEntity)
 
-    @Query("SELECT * FROM mail_messages ORDER BY receivedTime DESC, seq DESC LIMIT :limit")
+    @Query("SELECT * FROM mail_messages WHERE deleted = 0 ORDER BY receivedTime DESC, seq DESC LIMIT :limit")
     fun observeRecent(limit: Int): Flow<List<MailMessageEntity>>
 
-    @Query("SELECT * FROM mail_messages WHERE eventId = :eventId LIMIT 1")
-    fun observeByEventId(eventId: String): Flow<MailMessageEntity?>
+    @Query("SELECT * FROM mail_messages WHERE mailKey = :mailKey LIMIT 1")
+    fun observeByMailKey(mailKey: String): Flow<MailMessageEntity?>
+
+    @Query("SELECT * FROM mail_messages WHERE mailKey = :identifier OR eventId = :identifier LIMIT 1")
+    fun observeByIdentifier(identifier: String): Flow<MailMessageEntity?>
+
+    @Query("SELECT * FROM mail_messages WHERE mailKey = :mailKey LIMIT 1")
+    suspend fun getByMailKey(mailKey: String): MailMessageEntity?
+
+    @Query("UPDATE mail_messages SET unread = 0, isNew = 0 WHERE mailKey = :mailKey")
+    suspend fun markRead(mailKey: String)
+
+    @Query("UPDATE mail_messages SET deleted = 1 WHERE mailKey = :mailKey")
+    suspend fun markDeleted(mailKey: String)
 
     @Query("SELECT COUNT(*) FROM mail_messages")
+    suspend fun count(): Int
+}
+
+@Dao
+interface PendingMarkReadDao {
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: PendingMarkReadEntity)
+
+    @Query("SELECT * FROM pending_mark_read WHERE mailKey = :mailKey LIMIT 1")
+    suspend fun getByMailKey(mailKey: String): PendingMarkReadEntity?
+
+    @Query("SELECT * FROM pending_mark_read ORDER BY queuedAt, mailKey")
+    suspend fun getPending(): List<PendingMarkReadEntity>
+
+    @Query("UPDATE pending_mark_read SET attempts = attempts + 1, lastError = :error WHERE mailKey = :mailKey")
+    suspend fun incrementAttempt(mailKey: String, error: String?)
+
+    @Query("DELETE FROM pending_mark_read WHERE mailKey = :mailKey")
+    suspend fun remove(mailKey: String)
+
+    @Query("SELECT COUNT(*) FROM pending_mark_read")
     suspend fun count(): Int
 }
 
@@ -62,6 +95,9 @@ interface NotificationOutboxDao {
 
     @Query("SELECT * FROM notification_outbox WHERE eventId = :eventId LIMIT 1")
     suspend fun getByEventId(eventId: String): NotificationOutboxEntity?
+
+    @Query("SELECT notificationId FROM notification_outbox WHERE mailKey = :mailKey AND status != 'SKIPPED'")
+    suspend fun getNotificationIdsForMailKey(mailKey: String): List<Int>
 
     @Query("UPDATE notification_outbox SET status = 'POSTED' WHERE eventId = :eventId")
     suspend fun markPosted(eventId: String)

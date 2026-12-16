@@ -5,6 +5,9 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.room.Room
+import androidx.sqlite.db.SupportSQLiteDatabase
+import androidx.sqlite.db.SupportSQLiteOpenHelper
+import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.core.app.ApplicationProvider
 import dev.j3pf.outlookbridge.data.local.db.OutlookBridgeDatabase
 import dev.j3pf.outlookbridge.data.local.db.RoomCalendarMappingRepository
@@ -13,11 +16,13 @@ import dev.j3pf.outlookbridge.data.local.security.KeystoreTokenStore
 import dev.j3pf.outlookbridge.data.local.security.TokenKeyStore
 import dev.j3pf.outlookbridge.data.local.settings.DataStoreSettingsStore
 import dev.j3pf.outlookbridge.domain.model.CalendarMapping
+import dev.j3pf.outlookbridge.domain.model.MailAttachment
+import dev.j3pf.outlookbridge.domain.model.MailItem
 import dev.j3pf.outlookbridge.domain.model.RelayEvent
 import dev.j3pf.outlookbridge.domain.model.RelayEventPayload
 import dev.j3pf.outlookbridge.domain.model.RelayEventType
 import dev.j3pf.outlookbridge.domain.ports.LocalEventStore
-import dev.j3pf.outlookbridge.domain.rules.DeterministicNotificationId
+import dev.j3pf.outlookbridge.domain.rules.NotificationIdGenerator
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -78,7 +83,295 @@ class RoomLocalEventStoreTest {
         assertEquals("Sender", mail.senderName)
         val notification = store.getPendingNotificationOutbox().single()
         assertEquals("Sender", notification.senderDisplay)
-        assertEquals(DeterministicNotificationId.fromEventId(wsEvent.eventId), notification.notificationId)
+        assertEquals(NotificationIdGenerator.forMailKey(mail.mailKey), notification.notificationId)
+    }
+
+    @Test
+    fun mailUpsertInsertsSilentlyAndMailDeleteCreatesHiddenTombstone() = runBlocking {
+        val store = newStore()
+        val upsert = RelayEvent(
+            seq = 3,
+            eventId = "upsert-3",
+            dedupeKey = "mail:upsert:key-3",
+            type = RelayEventType.MailUpsert,
+            occurredAt = "2026-01-01T10:00:00Z",
+            receivedAt = "2026-01-01T10:00:01Z",
+            payload = RelayEventPayload.MailUpsert(
+                mailKey = "key-3",
+                entryId = "entry-3",
+                subject = "Historical",
+                receivedTime = "2026-01-01T09:00:00Z",
+                unread = true,
+                isNew = false,
+                notify = false,
+                updatedSeq = 3,
+            ),
+        )
+        store.applyEventsAtomically(listOf(upsert), advanceCursor = true)
+
+        assertEquals("key-3", store.observeRecentMail().first().single().mailKey)
+        assertTrue(store.getPendingNotificationOutbox().isEmpty())
+
+        val update = upsert.copy(
+            seq = 4,
+            eventId = "upsert-4",
+            dedupeKey = "mail:upsert:key-3:v2",
+            payload = (upsert.payload as RelayEventPayload.MailUpsert).copy(
+                folderName = "Archive",
+                body = "Updated body",
+                attachments = listOf(MailAttachment("att-3", "report.pdf", "application/pdf")),
+                updatedSeq = 4,
+            ),
+        )
+        store.applyEventsAtomically(listOf(update), advanceCursor = true)
+        val updated = store.observeMailByKey("key-3").first()!!
+        assertEquals("Archive", updated.folderName)
+        assertEquals("Updated body", updated.body)
+        assertEquals("att-3", updated.attachments.single().attachmentId)
+        assertTrue(store.getPendingNotificationOutbox().isEmpty())
+
+        val delete = RelayEvent(
+            seq = 5,
+            eventId = "delete-5",
+            dedupeKey = "mail:delete:key-3",
+            type = RelayEventType.MailDelete,
+            occurredAt = "2026-01-01T10:01:00Z",
+            receivedAt = "2026-01-01T10:01:01Z",
+            payload = RelayEventPayload.MailDelete(mailKey = "key-3"),
+        )
+        store.applyEventsAtomically(listOf(delete), advanceCursor = true)
+
+        assertTrue(store.observeRecentMail().first().isEmpty())
+        assertTrue(store.observeMailById("key-3").first()!!.deleted)
+    }
+
+    @Test
+    fun receivedMailNotifiesOnlyWhenBothNewAndNotifyAreTrue() = runBlocking {
+        val store = newStore()
+        listOf(false to true, true to false, false to false).forEachIndexed { index, flags ->
+            val base = mailEvent(index + 1L, "quiet-$index", "quiet-dedupe-$index")
+            val quiet = base.copy(
+                payload = (base.payload as RelayEventPayload.MailReceived).copy(
+                    isNew = flags.first,
+                    notify = flags.second,
+                ),
+            )
+            store.applyEventsAtomically(listOf(quiet), advanceCursor = true)
+        }
+
+        assertTrue(store.getPendingNotificationOutbox().isEmpty())
+    }
+
+    @Test
+    fun migrationFromV1PreservesRowsAndCreatesMailKeyPrimaryKeyAndPendingReadQueue() {
+        val dbFile = File(System.getProperty("java.io.tmpdir"), "mig-${UUID.randomUUID().toString().take(8)}.db")
+        val helper = FrameworkSQLiteOpenHelperFactory().create(
+            SupportSQLiteOpenHelper.Configuration.builder(context)
+                .name(dbFile.absolutePath)
+                .callback(object : SupportSQLiteOpenHelper.Callback(1) {
+                    override fun onCreate(database: SupportSQLiteDatabase) {
+                        database.execSQL(
+                            """CREATE TABLE mail_messages (
+                                eventId TEXT NOT NULL PRIMARY KEY, dedupeKey TEXT NOT NULL UNIQUE,
+                                seq INTEGER NOT NULL, senderName TEXT NOT NULL,
+                                senderEmailAddress TEXT NOT NULL, subject TEXT NOT NULL,
+                                receivedTime TEXT NOT NULL, bodyPreview TEXT NOT NULL,
+                                body TEXT NOT NULL, unread INTEGER NOT NULL, importance INTEGER NOT NULL,
+                                attachmentsCount INTEGER NOT NULL, conversationId TEXT NOT NULL,
+                                folderName TEXT NOT NULL
+                            )""".trimIndent(),
+                        )
+                        database.execSQL(
+                            """CREATE TABLE notification_outbox (
+                                eventId TEXT NOT NULL PRIMARY KEY, notificationId INTEGER NOT NULL,
+                                senderDisplay TEXT NOT NULL, subject TEXT NOT NULL,
+                                bodyPreview TEXT NOT NULL, body TEXT NOT NULL,
+                                receivedTime TEXT NOT NULL, status TEXT NOT NULL
+                            )""".trimIndent(),
+                        )
+                        database.execSQL(
+                            """INSERT INTO mail_messages VALUES
+                                ('event-old', 'dedupe-old', 5, 'Old', 'old@example.test', 'Old subject',
+                                 '2026-01-01T08:00:00Z', 'Old preview', 'Old body', 1, 1, 0, 'conv', 'Inbox'),
+                                ('event-new', 'dedupe-new', 8, 'New', 'new@example.test', 'New subject',
+                                 '2026-01-01T09:00:00Z', 'New preview', 'New body', 0, 2, 1, 'conv', 'Inbox'),
+                                ('event-fallback', 'dedupe-fallback', 4, 'Fallback', 'f@example.test', 'Fallback',
+                                 '2026-01-01T07:00:00Z', '', '', 1, 0, 0, '', '')""".trimIndent(),
+                        )
+                        database.execSQL(
+                            "INSERT INTO notification_outbox VALUES ('event-new', 10001, 'New', 'New subject', 'Preview', 'Body', '2026-01-01T09:00:00Z', 'POSTED')",
+                        )
+                    }
+
+                    override fun onUpgrade(database: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+                })
+                .build(),
+        )
+        try {
+            val db = helper.writableDatabase
+            OutlookBridgeDatabase.MIGRATION_1_2.migrate(db)
+
+            val columns = mutableMapOf<String, Int>()
+            db.query("PRAGMA table_info(mail_messages)").use { cursor ->
+                while (cursor.moveToNext()) columns[cursor.getString(1)] = cursor.getInt(5)
+            }
+            assertEquals(1, columns["mailKey"])
+            assertFalse(columns.containsKey("eventId") && columns["eventId"] == 1)
+            assertEquals(3, db.query("SELECT COUNT(*) FROM mail_messages").use { it.moveToFirst(); it.getInt(0) })
+            db.query("SELECT eventId, isNew, attachmentsJson, contentHash, updatedSeq, updatedAt, deleted FROM mail_messages WHERE mailKey = 'event-new'").use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals("event-new", cursor.getString(0))
+                assertEquals(0, cursor.getInt(1))
+                assertEquals("[]", cursor.getString(2))
+                assertEquals("", cursor.getString(3))
+                assertEquals(8L, cursor.getLong(4))
+                assertEquals("2026-01-01T09:00:00Z", cursor.getString(5))
+                assertEquals(0, cursor.getInt(6))
+            }
+            assertEquals("event-new", db.query("SELECT mailKey FROM notification_outbox WHERE eventId = 'event-new'").use { it.moveToFirst(); it.getString(0) })
+            assertEquals(1, db.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'pending_mark_read'").use { it.moveToFirst(); it.getInt(0) })
+            assertEquals("event-fallback", db.query("SELECT mailKey FROM mail_messages WHERE eventId = 'event-fallback'").use { it.moveToFirst(); it.getString(0) })
+        } finally {
+            helper.close()
+            dbFile.delete()
+        }
+    }
+
+    @Test
+    fun migrationDeduplicatesMatchingEntryIdsByHighestSequence() {
+        val dbFile = File(System.getProperty("java.io.tmpdir"), "dup-${UUID.randomUUID().toString().take(8)}.db")
+        val helper = FrameworkSQLiteOpenHelperFactory().create(
+            SupportSQLiteOpenHelper.Configuration.builder(context)
+                .name(dbFile.absolutePath)
+                .callback(object : SupportSQLiteOpenHelper.Callback(1) {
+                    override fun onCreate(database: SupportSQLiteDatabase) {
+                        database.execSQL(
+                            """CREATE TABLE mail_messages (
+                                eventId TEXT NOT NULL PRIMARY KEY, dedupeKey TEXT NOT NULL UNIQUE,
+                                seq INTEGER NOT NULL, entryId TEXT NOT NULL, senderName TEXT NOT NULL,
+                                senderEmailAddress TEXT NOT NULL, subject TEXT NOT NULL,
+                                receivedTime TEXT NOT NULL, bodyPreview TEXT NOT NULL, body TEXT NOT NULL,
+                                unread INTEGER NOT NULL, importance INTEGER NOT NULL,
+                                attachmentsCount INTEGER NOT NULL, conversationId TEXT NOT NULL,
+                                folderName TEXT NOT NULL
+                            )""".trimIndent(),
+                        )
+                        database.execSQL(
+                            """CREATE TABLE notification_outbox (
+                                eventId TEXT NOT NULL PRIMARY KEY, notificationId INTEGER NOT NULL,
+                                senderDisplay TEXT NOT NULL, subject TEXT NOT NULL,
+                                bodyPreview TEXT NOT NULL, body TEXT NOT NULL,
+                                receivedTime TEXT NOT NULL, status TEXT NOT NULL
+                            )""".trimIndent(),
+                        )
+                        database.execSQL(
+                            """INSERT INTO mail_messages VALUES
+                                ('event-old', 'dedupe-old', 5, 'entry-key', 'Old', 'old@example.test',
+                                 'Old subject', '2026-01-01T08:00:00Z', '', '', 1, 1, 0, '', ''),
+                                ('event-new', 'dedupe-new', 8, 'entry-key', 'New', 'new@example.test',
+                                 'New subject', '2026-01-01T09:00:00Z', '', '', 0, 1, 0, '', '')""".trimIndent(),
+                        )
+                    }
+
+                    override fun onUpgrade(database: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+                })
+                .build(),
+        )
+        try {
+            val db = helper.writableDatabase
+            OutlookBridgeDatabase.MIGRATION_1_2.migrate(db)
+            assertEquals(1, db.query("SELECT COUNT(*) FROM mail_messages").use { it.moveToFirst(); it.getInt(0) })
+            db.query("SELECT mailKey, eventId, unread FROM mail_messages").use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals("entry-key", cursor.getString(0))
+                assertEquals("event-new", cursor.getString(1))
+                assertEquals(0, cursor.getInt(2))
+            }
+        } finally {
+            helper.close()
+            dbFile.delete()
+        }
+    }
+
+    @Test
+    fun staleMailUpdatesAreIgnoredAndPendingReadGuardsSnapshotsUntilReconciled() = runBlocking {
+        val store = newStore()
+        val initial = mailEvent(10, "received-10", "received-dedupe").copy(
+            payload = (mailEvent(10, "received-10", "received-dedupe").payload as RelayEventPayload.MailReceived)
+                .copy(mailKey = "mail-key", updatedSeq = 10, subject = "Current"),
+        )
+        store.applyEventsAtomically(listOf(initial), advanceCursor = true)
+
+        val stale = RelayEvent(
+            seq = 11,
+            eventId = "upsert-stale",
+            dedupeKey = "upsert-stale-key",
+            type = RelayEventType.MailUpsert,
+            occurredAt = "2026-01-01T10:01:00Z",
+            receivedAt = "2026-01-01T10:01:01Z",
+            payload = RelayEventPayload.MailUpsert(
+                mailKey = "mail-key",
+                subject = "Stale",
+                receivedTime = "2026-01-01T09:59:00Z",
+                unread = true,
+                updatedSeq = 9,
+            ),
+        )
+        store.applyEventsAtomically(listOf(stale), advanceCursor = true)
+        assertEquals("Current", store.observeMailByKey("mail-key").first()!!.subject)
+
+        val outcome = store.markMailReadOptimistic("mail-key")
+        assertEquals(listOf(NotificationIdGenerator.forMailKey("mail-key")), outcome.notificationIdsToCancel)
+        assertFalse(store.observeMailByKey("mail-key").first()!!.unread)
+        assertFalse(store.observeMailByKey("mail-key").first()!!.isNew)
+
+        val unreadUpsert = RelayEvent(
+            seq = 12,
+            eventId = "upsert-after-read",
+            dedupeKey = "upsert-after-read-key",
+            type = RelayEventType.MailUpsert,
+            occurredAt = "2026-01-01T10:02:00Z",
+            receivedAt = "2026-01-01T10:02:01Z",
+            payload = RelayEventPayload.MailUpsert(
+                mailKey = "mail-key",
+                subject = "Upsert after read",
+                receivedTime = "2026-01-01T09:59:00Z",
+                unread = true,
+                isNew = true,
+                updatedSeq = 12,
+            ),
+        )
+        store.applyEventsAtomically(listOf(unreadUpsert), advanceCursor = true)
+        assertFalse(store.observeMailByKey("mail-key").first()!!.unread)
+        assertFalse(store.observeMailByKey("mail-key").first()!!.isNew)
+
+        store.upsertMailSnapshot(
+            listOf(mailItem("mail-key", updatedSeq = 12, unread = true, isNew = true, subject = "Snapshot")),
+            lastSeq = 500,
+        )
+        assertEquals("Snapshot", store.observeMailByKey("mail-key").first()!!.subject)
+        assertFalse(store.observeMailByKey("mail-key").first()!!.unread)
+        assertFalse(store.observeMailByKey("mail-key").first()!!.isNew)
+        assertEquals(
+            listOf(MailAttachment("att-1", "report.pdf", "application/pdf", cached = false)),
+            store.observeMailByKey("mail-key").first()!!.attachments,
+        )
+        store.updateAttachmentState(
+            "mail-key",
+            MailAttachment("att-1", "report.pdf", "application/pdf", cached = true, blobId = "blob-1"),
+        )
+        assertEquals("blob-1", store.observeMailByKey("mail-key").first()!!.attachments.single().blobId)
+        assertEquals(12L, store.getLastSeq())
+
+        store.incrementPendingMarkReadAttempt("mail-key", "offline")
+        val action = store.getPendingMarkReadActions().single()
+        assertTrue(action.read)
+        assertEquals(1, action.attempts)
+        assertEquals("offline", action.lastError)
+        store.reconcileMarkReadSuccess("mail-key", updatedSeq = 13)
+        assertTrue(store.getPendingMarkReadActions().isEmpty())
+        assertFalse(store.observeMailByKey("mail-key").first()!!.unread)
+        assertEquals(13L, store.observeMailByKey("mail-key").first()!!.updatedSeq)
     }
 
     @Test
@@ -225,7 +518,7 @@ class RoomLocalEventStoreTest {
 
     @Test
     fun `reopened file database preserves cursor and deduplicates repeated mail without re-enqueuing outbox`() = runBlocking {
-        val dbFile = File(context.cacheDir, "restart-dedupe-${UUID.randomUUID()}.db")
+        val dbFile = File(System.getProperty("java.io.tmpdir"), "rm-${UUID.randomUUID().toString().take(8)}.db")
         try {
             val firstDb = Room.databaseBuilder(context, OutlookBridgeDatabase::class.java, dbFile.absolutePath)
                 .allowMainThreadQueries()
@@ -277,6 +570,34 @@ class RoomLocalEventStoreTest {
         val ordered = store.observeRecentMail(10).first()
         assertEquals(listOf("evt-newest", "evt-middle", "evt-old"), ordered.map { it.eventId })
     }
+
+    private fun mailItem(
+        mailKey: String,
+        updatedSeq: Long,
+        unread: Boolean,
+        isNew: Boolean,
+        subject: String = "Snapshot",
+    ) = MailItem(
+        mailKey = mailKey,
+        entryId = "entry-$mailKey",
+        conversationId = "conversation-1",
+        folderName = "Inbox",
+        subject = subject,
+        senderName = "Sender",
+        senderEmailAddress = "sender@example.test",
+        receivedTime = "2026-01-01T09:59:00Z",
+        unread = unread,
+        isNew = isNew,
+        importance = 1,
+        attachmentsCount = 0,
+        attachments = listOf(MailAttachment("att-1", "report.pdf", "application/pdf", cached = false)),
+        body = "Body",
+        bodyPreview = "Preview",
+        deleted = false,
+        contentHash = "hash-$updatedSeq",
+        updatedSeq = updatedSeq,
+        updatedAt = "2026-01-01T10:00:00Z",
+    )
 
     private fun newStore(): LocalEventStore = RoomLocalEventStore(database())
 

@@ -1,5 +1,6 @@
 package dev.j3pf.outlookbridge.data.local.db
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
@@ -18,25 +19,39 @@ data class SeenEventEntity(
     val appliedAt: String,
 )
 
-@Entity(
-    tableName = "mail_messages",
-    indices = [Index(value = ["dedupeKey"], unique = true)],
-)
+@Entity(tableName = "mail_messages")
 data class MailMessageEntity(
-    @PrimaryKey val eventId: String,
+    @PrimaryKey val mailKey: String,
+    val eventId: String,
     val dedupeKey: String,
     val seq: Long,
-    val senderName: String,
-    val senderEmailAddress: String,
+    val entryId: String?,
+    val conversationId: String?,
+    val folderName: String?,
+    val senderName: String?,
+    val senderEmailAddress: String?,
     val subject: String,
     val receivedTime: String,
-    val bodyPreview: String,
-    val body: String,
+    val bodyPreview: String?,
+    val body: String?,
     val unread: Boolean,
-    val importance: Int,
+    val isNew: Boolean,
+    val importance: Int?,
     val attachmentsCount: Int,
-    val conversationId: String,
-    val folderName: String,
+    val attachmentsJson: String,
+    val contentHash: String,
+    val updatedSeq: Long,
+    val updatedAt: String,
+    val deleted: Boolean,
+)
+
+@Entity(tableName = "pending_mark_read")
+data class PendingMarkReadEntity(
+    @PrimaryKey val mailKey: String,
+    val read: Boolean,
+    val queuedAt: String,
+    @ColumnInfo(defaultValue = "0") val attempts: Int = 0,
+    val lastError: String? = null,
 )
 
 @Entity(tableName = "synced_calendar_mappings")
@@ -70,6 +85,7 @@ data class NotificationOutboxEntity(
     val body: String,
     val receivedTime: String,
     val status: String,
+    @ColumnInfo(defaultValue = "''") val mailKey: String = "",
 )
 
 @Entity(tableName = "sync_state")
