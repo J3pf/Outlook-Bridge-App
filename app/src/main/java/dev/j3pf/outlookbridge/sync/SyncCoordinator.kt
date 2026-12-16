@@ -393,7 +393,10 @@ class SyncCoordinator(
                 )
             }
 
-            is WsServerFrame.Pong, is WsServerFrame.Unknown -> Unit
+            is WsServerFrame.Pong,
+            is WsServerFrame.AttachmentReady,
+            is WsServerFrame.AttachmentFailed,
+            is WsServerFrame.Unknown -> Unit
         }
     }
 

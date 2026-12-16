@@ -1,6 +1,8 @@
 package dev.j3pf.outlookbridge.domain.rules
 
 import dev.j3pf.outlookbridge.domain.model.EventsPage
+import dev.j3pf.outlookbridge.domain.model.MailItem
+import dev.j3pf.outlookbridge.domain.model.MailSnapshotCursor
 import java.net.URI
 import java.security.MessageDigest
 import java.time.Instant
@@ -18,6 +20,31 @@ sealed interface UrlValidationResult {
     ) : UrlValidationResult {
         fun httpUrl(path: String): String = joinPath(httpBaseUrl, path)
         fun webSocketUrl(path: String): String = joinPath(wsBaseUrl, path)
+        fun healthUrl(): String = httpUrl("/v1/healthz")
+        fun eventsUrl(sinceSeq: Long = 0L, limit: Int = 500): String =
+            httpUrl("/v1/mobile/events?sinceSeq=$sinceSeq&limit=$limit")
+        fun calendarUrl(includeDeleted: Boolean = false): String =
+            httpUrl("/v1/mobile/calendar?includeDeleted=$includeDeleted")
+        fun ackUrl(): String = httpUrl("/v1/mobile/ack")
+        fun mobileWebSocketUrl(): String = webSocketUrl("/v1/mobile/ws")
+        fun mailsUrl(
+            includeDeleted: Boolean = false,
+            limit: Int = 500,
+            before: String? = null,
+            beforeSeq: Long? = null,
+        ): String {
+            val query = mutableListOf("includeDeleted=$includeDeleted", "limit=$limit")
+            before?.let { query += "before=${encodeQueryComponent(it)}" }
+            beforeSeq?.let { query += "beforeSeq=$it" }
+            return httpUrl("/v1/mobile/mails?${query.joinToString("&")}")
+        }
+        fun mailReadUrl(mailKey: String): String =
+            httpUrl("/v1/mobile/mails/${encodePathSegment(mailKey)}/read")
+        fun attachmentRequestUrl(mailKey: String, attachmentId: String): String =
+            httpUrl("/v1/mobile/mails/${encodePathSegment(mailKey)}/attachments/${encodePathSegment(attachmentId)}/request")
+        fun attachmentStatusUrl(mailKey: String, attachmentId: String): String =
+            httpUrl("/v1/mobile/mails/${encodePathSegment(mailKey)}/attachments/${encodePathSegment(attachmentId)}/status")
+        fun blobUrl(blobId: String): String = httpUrl("/v1/mobile/blobs/${encodePathSegment(blobId)}")
 
         private fun joinPath(base: String, path: String): String {
             val cleanBase = base.trimEnd('/')
@@ -155,21 +182,55 @@ object BackoffPolicy {
     }
 }
 
+object NotificationIdGenerator {
+    fun forMailKey(mailKey: String): Int = hashToNotificationId(mailKey)
+
+    fun forMailEvent(mailKey: String): Int = forMailKey(mailKey)
+}
+
 object DeterministicNotificationId {
     const val SERVICE_NOTIFICATION_ID = 1001
     const val CALENDAR_SYNC_NOTIFICATION_ID = 1002
     const val CONNECTION_ALERT_NOTIFICATION_ID = 1003
 
-    fun fromEventId(eventId: String): Int {
-        val digest = MessageDigest.getInstance("SHA-256").digest(eventId.toByteArray(Charsets.UTF_8))
-        val raw = ((digest[0].toInt() and 0x7F) shl 24) or
-            ((digest[1].toInt() and 0xFF) shl 16) or
-            ((digest[2].toInt() and 0xFF) shl 8) or
-            (digest[3].toInt() and 0xFF)
-        // Always >= 10_000, keeping notification IDs strictly disjoint from reserved service/summary/alert IDs (1001..1003).
-        return (raw % 1_000_000_000) + 10_000
+    fun fromEventId(eventId: String): Int = hashToNotificationId(eventId)
+}
+
+private fun hashToNotificationId(value: String): Int {
+    val digest = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
+    val raw = ((digest[0].toInt() and 0x7F) shl 24) or
+        ((digest[1].toInt() and 0xFF) shl 16) or
+        ((digest[2].toInt() and 0xFF) shl 8) or
+        (digest[3].toInt() and 0xFF)
+    return (raw % 1_000_000_000) + 10_000
+}
+
+object MailSnapshotPaginationRules {
+    fun nextCursor(items: List<MailItem>, limit: Int = 500): MailSnapshotCursor? {
+        if (limit !in 1..1000 || items.size < limit) return null
+        val last = items.lastOrNull() ?: return null
+        return MailSnapshotCursor(before = last.receivedTime, beforeSeq = last.updatedSeq)
     }
 }
+
+private fun encodePathSegment(value: String): String = buildString {
+    val hex = "0123456789ABCDEF"
+    value.toByteArray(Charsets.UTF_8).forEach { byte ->
+        val current = byte.toInt() and 0xFF
+        val unreserved = current in 'A'.code..'Z'.code ||
+            current in 'a'.code..'z'.code ||
+            current in '0'.code..'9'.code ||
+            current == '-'.code || current == '.'.code || current == '_'.code || current == '~'.code
+        if (unreserved) {
+            append(current.toChar())
+        } else {
+            append('%').append(hex[current ushr 4]).append(hex[current and 0x0F])
+        }
+    }
+}
+
+private fun encodeQueryComponent(value: String): String =
+    java.net.URLEncoder.encode(value, "UTF-8").replace("+", "%20")
 
 object RelayTimestampParser {
     fun parseInstantOrNull(

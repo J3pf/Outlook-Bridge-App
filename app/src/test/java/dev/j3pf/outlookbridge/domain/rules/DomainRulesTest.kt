@@ -1,9 +1,14 @@
 package dev.j3pf.outlookbridge.domain.rules
 
 import dev.j3pf.outlookbridge.domain.model.EventsPage
+import dev.j3pf.outlookbridge.domain.model.MailAttachment
+import dev.j3pf.outlookbridge.domain.model.MailItem
+import dev.j3pf.outlookbridge.domain.model.MailSnapshotCursor
 import dev.j3pf.outlookbridge.domain.model.RelayEvent
 import dev.j3pf.outlookbridge.domain.model.RelayEventPayload
 import dev.j3pf.outlookbridge.domain.model.RelayEventType
+import dev.j3pf.outlookbridge.domain.rules.MailSnapshotPaginationRules
+import dev.j3pf.outlookbridge.domain.rules.NotificationIdGenerator
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -95,6 +100,74 @@ class DomainRulesTest {
 
         assertEquals(RelayEventType.MailReceived, known)
         assertEquals("future.event.v2", unknown.wireName)
+    }
+
+    @Test
+    fun `mail endpoint urls preserve configured subpaths and encode path segments`() {
+        val bases = listOf(
+            "https://drift.tailb029d8.ts.net/outlook/" to "https://drift.tailb029d8.ts.net/outlook",
+            "https://host.example/outlook" to "https://host.example/outlook",
+        )
+        bases.forEach { (input, expectedBase) ->
+            val valid = RelayUrlValidator.normalizeAndValidate(input) as UrlValidationResult.Valid
+            assertEquals("$expectedBase/v1/healthz", valid.healthUrl())
+            assertEquals("$expectedBase/v1/mobile/events?sinceSeq=4&limit=9", valid.eventsUrl(4, 9))
+            assertEquals("$expectedBase/v1/mobile/calendar?includeDeleted=true", valid.calendarUrl(true))
+            assertEquals("$expectedBase/v1/mobile/ack", valid.ackUrl())
+            assertEquals("${expectedBase.replaceFirst("https://", "wss://")}/v1/mobile/ws", valid.mobileWebSocketUrl())
+            assertEquals(
+                "$expectedBase/v1/mobile/mails?includeDeleted=true&limit=2&before=2026-12-15T12%3A00%3A00.000Z&beforeSeq=8",
+                valid.mailsUrl(true, 2, "2026-12-15T12:00:00.000Z", 8),
+            )
+            assertEquals(
+                "$expectedBase/v1/mobile/mails/entry%3Afolder%2Fid%20value/read",
+                valid.mailReadUrl("entry:folder/id value"),
+            )
+            assertEquals(
+                "$expectedBase/v1/mobile/mails/entry%3Aid/attachments/attach%3Aid%2F1/request",
+                valid.attachmentRequestUrl("entry:id", "attach:id/1"),
+            )
+            assertEquals(
+                "$expectedBase/v1/mobile/mails/entry%3Aid/attachments/attach%3Aid%2F1/status",
+                valid.attachmentStatusUrl("entry:id", "attach:id/1"),
+            )
+            assertEquals("$expectedBase/v1/mobile/blobs/blob%2Fid", valid.blobUrl("blob/id"))
+        }
+    }
+
+    @Test
+    fun `mail notification ids and snapshot pagination are deterministic`() {
+        assertEquals(NotificationIdGenerator.forMailKey("mail:key"), NotificationIdGenerator.forMailKey("mail:key"))
+        assertEquals(NotificationIdGenerator.forMailKey("mail:key"), NotificationIdGenerator.forMailEvent("mail:key"))
+        assertNotEquals(NotificationIdGenerator.forMailKey("mail:key"), NotificationIdGenerator.forMailKey("other"))
+
+        val mail = MailItem(
+            mailKey = "mail:key",
+            entryId = "entry",
+            conversationId = null,
+            folderName = "Inbox",
+            subject = "Subject",
+            senderName = null,
+            senderEmailAddress = "sender@example.com",
+            receivedTime = "2026-12-15T12:00:00.000Z",
+            unread = true,
+            isNew = false,
+            importance = 1,
+            attachmentsCount = 1,
+            attachments = listOf(MailAttachment("a", "file.pdf", "application/pdf", 12L, cached = false)),
+            body = null,
+            bodyPreview = "Preview",
+            deleted = false,
+            contentHash = "hash",
+            updatedSeq = 17,
+            updatedAt = "2026-12-15T12:01:00.000Z",
+        )
+        assertEquals(null, MailSnapshotPaginationRules.nextCursor(emptyList(), limit = 1))
+        assertEquals(null, MailSnapshotPaginationRules.nextCursor(listOf(mail), limit = 2))
+        assertEquals(
+            MailSnapshotCursor(before = mail.receivedTime, beforeSeq = mail.updatedSeq),
+            MailSnapshotPaginationRules.nextCursor(listOf(mail), limit = 1),
+        )
     }
 
     private fun sampleEvent(seq: Long) = RelayEvent(

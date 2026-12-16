@@ -40,7 +40,7 @@ class OkHttpRelayWebSocketClient(
         }
         val request = try {
             Request.Builder()
-                .url(validUrl.webSocketUrl("/v1/mobile/ws"))
+                .url(validUrl.mobileWebSocketUrl())
                 .header("Authorization", "Bearer $token")
                 .build()
         } catch (_: Exception) {
@@ -146,6 +146,40 @@ class OkHttpRelayWebSocketClient(
                 ?: WsServerFrame.Unknown(inbound.type)
             "error" -> inbound.error?.let(WsServerFrame::Error)
                 ?: WsServerFrame.Unknown(inbound.type)
+            "attachment.ready" -> {
+                val mailKey = inbound.mailKey
+                val attachmentId = inbound.attachmentId
+                val blobId = inbound.blobId
+                val fileName = inbound.fileName
+                val contentType = inbound.contentType
+                val downloadUrl = inbound.downloadUrl
+                if (mailKey != null && attachmentId != null && blobId != null &&
+                    fileName != null && contentType != null && downloadUrl != null
+                ) {
+                    WsServerFrame.AttachmentReady(
+                        mailKey = mailKey,
+                        attachmentId = attachmentId,
+                        blobId = blobId,
+                        fileName = fileName,
+                        contentType = contentType,
+                        sizeBytes = inbound.sizeBytes,
+                        downloadUrl = downloadUrl,
+                    )
+                } else {
+                    WsServerFrame.Unknown(inbound.type)
+                }
+            }
+            "attachment.failed" -> {
+                val mailKey = inbound.mailKey
+                val attachmentId = inbound.attachmentId
+                val commandId = inbound.commandId
+                val error = inbound.error
+                if (mailKey != null && attachmentId != null && commandId != null && error != null) {
+                    WsServerFrame.AttachmentFailed(mailKey, attachmentId, commandId, error)
+                } else {
+                    WsServerFrame.Unknown(inbound.type)
+                }
+            }
             else -> WsServerFrame.Unknown(inbound.type)
         }
     }

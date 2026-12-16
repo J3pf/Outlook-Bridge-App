@@ -15,6 +15,13 @@ data class MailMessage(
     val attachmentsCount: Int,
     val conversationId: String,
     val folderName: String,
+    val mailKey: String = eventId,
+    val isNew: Boolean = false,
+    val deleted: Boolean = false,
+    val attachments: List<MailAttachment> = emptyList(),
+    val contentHash: String = "",
+    val updatedSeq: Long = seq,
+    val updatedAt: String = receivedTime,
 )
 
 enum class NotificationOutboxStatus {

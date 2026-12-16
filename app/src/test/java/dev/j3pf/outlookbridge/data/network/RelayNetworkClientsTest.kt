@@ -1,7 +1,12 @@
 package dev.j3pf.outlookbridge.data.network
 
+import dev.j3pf.outlookbridge.domain.model.AttachmentRequestResult
+import dev.j3pf.outlookbridge.domain.model.AttachmentStatusResult
 import dev.j3pf.outlookbridge.domain.model.CalendarSnapshot
+import dev.j3pf.outlookbridge.domain.model.DownloadedBlob
 import dev.j3pf.outlookbridge.domain.model.EventsPage
+import dev.j3pf.outlookbridge.domain.model.MarkReadResult
+import dev.j3pf.outlookbridge.domain.model.MailSnapshotPage
 import dev.j3pf.outlookbridge.domain.model.RelayEventPayload
 import dev.j3pf.outlookbridge.domain.model.RelayEventType
 import dev.j3pf.outlookbridge.domain.model.WsServerFrame
@@ -22,6 +27,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okio.Buffer
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.junit.After
@@ -211,6 +217,181 @@ class RelayNetworkClientsTest {
         val request = server.takeRequest(2, TimeUnit.SECONDS)
         assertNotNull(request)
         assertEquals("Bearer ws-secret", request!!.getHeader("Authorization"))
+    }
+
+    @Test
+    fun `mail snapshot parses attachment metadata and cursor query through subpath`() = runBlocking {
+        server.enqueue(
+            MockResponse().setBody(
+                """
+                {"items":[{"mailKey":"entry:mail-1","entryId":"mail-1","conversationId":null,"folderName":"Inbox","subject":"Report","senderName":"Sender","senderEmailAddress":"sender@example.com","receivedTime":"2026-12-15T12:00:00.000Z","unread":true,"isNew":false,"importance":2,"attachmentsCount":1,"attachments":[{"attachmentId":"att:1","fileName":"report.pdf","contentType":"application/pdf","sizeBytes":1234,"index":1,"isInline":false,"downloadable":true,"cached":true,"blobId":"blob-1"}],"body":"Body","bodyPreview":"Preview","deleted":true,"contentHash":"hash","updatedSeq":7,"updatedAt":"2026-12-15T12:01:00.000Z"}],"lastSeq":99}
+                """.trimIndent(),
+            ),
+        )
+        val result = OkHttpRelayApiClient().fetchMails(
+            server.url("/outlook/").toString(), "token", includeDeleted = true, limit = 2,
+            before = "2026-12-15T12:00:00.000Z", beforeSeq = 8,
+        ) as RelayCallResult.Success<MailSnapshotPage>
+        val mail = result.value.items.single()
+        assertEquals("entry:mail-1", mail.mailKey)
+        assertFalse(mail.isNew)
+        assertTrue(mail.deleted)
+        assertEquals(7L, mail.updatedSeq)
+        assertEquals("blob-1", mail.attachments.single().blobId)
+        assertEquals(1234L, mail.attachments.single().sizeBytes)
+        assertEquals(
+            "/outlook/v1/mobile/mails?includeDeleted=true&limit=2&before=2026-12-15T12%3A00%3A00.000Z&beforeSeq=8",
+            server.takeRequest().path,
+        )
+    }
+
+    @Test
+    fun `mail received upsert and delete events map rich payloads`() = runBlocking {
+        server.enqueue(
+            MockResponse().setBody(
+                """
+                {"events":[
+                  {"seq":1,"eventId":"received","dedupeKey":"d1","type":"mail.received","occurredAt":"o1","receivedAt":"r1","payload":{"mailKey":"m1","entryId":"e1","conversationId":"c1","folderName":"Inbox","subject":"New","senderName":"N","senderEmailAddress":"n@example.com","receivedTime":"t1","unread":true,"isNew":true,"notify":true,"importance":1,"attachmentsCount":1,"attachments":[{"attachmentId":"a1","fileName":"a.pdf","contentType":"application/pdf","sizeBytes":9,"index":2,"isInline":false,"downloadable":true,"cached":false}],"body":"body","bodyPreview":"preview","contentHash":"h1","updatedSeq":1,"updatedAt":"u1"}},
+                  {"seq":2,"eventId":"upsert","dedupeKey":"d2","type":"mail.upsert","occurredAt":"o2","receivedAt":"r2","payload":{"mailKey":"m1","entryId":"e1","subject":"Updated","receivedTime":"t1","unread":false,"isNew":false,"notify":false,"attachments":[],"deleted":false,"contentHash":"h2","updatedSeq":2,"updatedAt":"u2"}},
+                  {"seq":3,"eventId":"delete","dedupeKey":"d3","type":"mail.delete","occurredAt":"o3","receivedAt":"r3","payload":{"mailKey":"m1","entryId":"e1","reason":"deleted_or_moved"}}
+                ],"hasMore":false,"lastSeq":3}
+                """.trimIndent(),
+            ),
+        )
+        val page = (OkHttpRelayApiClient().fetchEvents(server.url("/").toString(), "token", 0)
+            as RelayCallResult.Success<EventsPage>).value
+        assertEquals(RelayEventType.MailReceived, page.events[0].type)
+        val received = page.events[0].payload as RelayEventPayload.MailReceived
+        assertEquals("m1", received.mailKey)
+        assertTrue(received.isNew)
+        assertTrue(received.notify)
+        assertEquals("a1", received.attachments.single().attachmentId)
+        assertEquals(RelayEventType.MailUpsert, page.events[1].type)
+        val upsert = page.events[1].payload as RelayEventPayload.MailUpsert
+        assertFalse(upsert.isNew)
+        assertFalse(upsert.notify)
+        assertEquals("h2", upsert.contentHash)
+        assertEquals(RelayEventType.MailDelete, page.events[2].type)
+        assertEquals(RelayEventPayload.MailDelete("m1", "e1", "deleted_or_moved"), page.events[2].payload)
+    }
+
+    @Test
+    fun `mark read posts encoded mail key and maps response`() = runBlocking {
+        server.enqueue(
+            MockResponse().setBody(
+                """{"ok":true,"mailKey":"entry:folder/id","unread":false,"isNew":false,"commandId":"cmd-1","updatedSeq":43}""",
+            ),
+        )
+        val result = OkHttpRelayApiClient().markMailRead(
+            server.url("/outlook").toString(), "token", "entry:folder/id", read = true,
+        ) as RelayCallResult.Success<MarkReadResult>
+        assertEquals("entry:folder/id", result.value.mailKey)
+        assertFalse(result.value.unread)
+        assertFalse(result.value.isNew)
+        assertEquals(43L, result.value.updatedSeq)
+        val request = server.takeRequest()
+        assertEquals("/outlook/v1/mobile/mails/entry%3Afolder%2Fid/read", request.path)
+        assertEquals("POST", request.method)
+        assertEquals("{\"read\":true}", request.body.readUtf8())
+        assertEquals("Bearer token", request.getHeader("Authorization"))
+    }
+
+    @Test
+    fun `attachment request and status variants map with encoded subpath urls`() = runBlocking {
+        val api = OkHttpRelayApiClient()
+        val baseUrl = server.url("/outlook/").toString()
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"ok":true,"status":"ready","blobId":"blob-1","downloadUrl":"/v1/mobile/blobs/blob-1","fileName":"ready.pdf","contentType":"application/pdf","sizeBytes":10}"""))
+        server.enqueue(MockResponse().setResponseCode(202).setBody("""{"ok":true,"status":"pending","commandId":"cmd-2","mailKey":"m:/","attachmentId":"a:/"}"""))
+        val ready = api.requestAttachment(baseUrl, "token", "m:/", "a:/") as RelayCallResult.Success<AttachmentRequestResult>
+        val pending = api.requestAttachment(baseUrl, "token", "m:/", "a:/") as RelayCallResult.Success<AttachmentRequestResult>
+        assertTrue(ready.value is AttachmentRequestResult.Ready)
+        assertTrue(pending.value is AttachmentRequestResult.Pending)
+        assertEquals("blob-1", (ready.value as AttachmentRequestResult.Ready).blobId)
+        assertEquals("cmd-2", (pending.value as AttachmentRequestResult.Pending).commandId)
+        val request = server.takeRequest()
+        assertEquals("/outlook/v1/mobile/mails/m%3A%2F/attachments/a%3A%2F/request", request.path)
+        assertEquals("{}", request.body.readUtf8())
+        val pendingRequest = server.takeRequest()
+        assertEquals("/outlook/v1/mobile/mails/m%3A%2F/attachments/a%3A%2F/request", pendingRequest.path)
+        assertEquals("{}", pendingRequest.body.readUtf8())
+
+        val statusResponses = listOf(
+            """{"status":"ready","blobId":"blob-2","downloadUrl":"/v1/mobile/blobs/blob-2","fileName":"f.pdf","contentType":"application/pdf","sizeBytes":20}""",
+            """{"status":"pending","commandId":"cmd-3"}""",
+            """{"status":"failed","commandId":"cmd-4","error":"fetch_failed"}""",
+            """{"status":"idle"}""",
+        )
+        statusResponses.forEach { server.enqueue(MockResponse().setBody(it)) }
+        val statuses = statusResponses.map {
+            api.fetchAttachmentStatus(baseUrl, "token", "m:/", "a:/") as RelayCallResult.Success<AttachmentStatusResult>
+        }.map { it.value }
+        assertTrue(statuses[0] is AttachmentStatusResult.Ready)
+        assertTrue(statuses[1] is AttachmentStatusResult.Pending)
+        assertTrue(statuses[2] is AttachmentStatusResult.Failed)
+        assertEquals(AttachmentStatusResult.Idle, statuses[3])
+        repeat(4) {
+            assertEquals("/outlook/v1/mobile/mails/m%3A%2F/attachments/a%3A%2F/status", server.takeRequest().path)
+        }
+    }
+
+    @Test
+    fun `blob download streams bytes and captures response headers`() = runBlocking {
+        server.enqueue(
+            MockResponse()
+                .addHeader("Content-Type", "application/pdf")
+                .addHeader("Content-Length", "4")
+                .addHeader("Content-Disposition", "attachment; filename=report.pdf; filename*=UTF-8''r%C3%A9sum%C3%A9%20final.pdf")
+                .setBody(Buffer().write(byteArrayOf(0, 1, 2, 255.toByte()))),
+        )
+        val destination = java.io.File.createTempFile("relay-blob", ".bin")
+        val result = OkHttpRelayApiClient().downloadBlob(
+            server.url("/outlook").toString(), "token", "blob/id", destination,
+        ) as RelayCallResult.Success<DownloadedBlob>
+        assertEquals(destination, result.value.file)
+        assertEquals("application/pdf", result.value.contentType)
+        assertEquals(4L, result.value.contentLength)
+        assertEquals("résumé final.pdf", result.value.fileName)
+        assertTrue(destination.readBytes().contentEquals(byteArrayOf(0, 1, 2, 255.toByte())))
+        val request = server.takeRequest()
+        assertEquals("/outlook/v1/mobile/blobs/blob%2Fid", request.path)
+        assertEquals("Bearer token", request.getHeader("Authorization"))
+    }
+
+    @Test
+    fun `blob download maps unauthorized and missing responses`() = runBlocking {
+        server.enqueue(MockResponse().setResponseCode(401))
+        server.enqueue(MockResponse().setResponseCode(404))
+        val api = OkHttpRelayApiClient()
+        val unauthorized = api.downloadBlob(server.url("/").toString(), "token", "missing", java.io.File("unused"))
+            as RelayCallResult.Failure
+        val missing = api.downloadBlob(server.url("/").toString(), "token", "missing", java.io.File("unused"))
+            as RelayCallResult.Failure
+        assertTrue(unauthorized.error is RelayError.Unauthorized)
+        assertTrue(missing.error is RelayError.NotFound)
+    }
+
+    @Test
+    fun `websocket parses attachment completion frames on subpath`() = runBlocking {
+        server.enqueue(
+            MockResponse().withWebSocketUpgrade(
+                object : WebSocketListener() {
+                    override fun onOpen(webSocket: WebSocket, response: okhttp3.Response) {
+                        webSocket.send("""{"type":"attachment.ready","mailKey":"m1","attachmentId":"a1","blobId":"b1","fileName":"f.pdf","contentType":"application/pdf","sizeBytes":12,"downloadUrl":"/v1/mobile/blobs/b1"}""")
+                        webSocket.send("""{"type":"attachment.failed","mailKey":"m1","attachmentId":"a1","commandId":"cmd","error":"fetch_failed"}""")
+                        webSocket.close(1000, "done")
+                    }
+                },
+            ),
+        )
+        val events = withTimeout(5_000) {
+            OkHttpRelayWebSocketClient().connect(server.url("/outlook").toString(), "token").take(3).toList()
+        }
+        val ready = (events[1] as WsClientEvent.Frame).frame as WsServerFrame.AttachmentReady
+        assertEquals("b1", ready.blobId)
+        assertEquals(12L, ready.sizeBytes)
+        val failed = (events[2] as WsClientEvent.Frame).frame as WsServerFrame.AttachmentFailed
+        assertEquals("fetch_failed", failed.error)
+        assertEquals("/outlook/v1/mobile/ws", server.takeRequest().path)
     }
 
     @Test

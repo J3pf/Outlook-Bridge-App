@@ -7,13 +7,19 @@ import dev.j3pf.outlookbridge.domain.model.CalendarSnapshot
 import dev.j3pf.outlookbridge.domain.model.CalendarTarget
 import dev.j3pf.outlookbridge.domain.model.HealthStatus
 import dev.j3pf.outlookbridge.domain.model.LocalDiagnosticsSnapshot
+import dev.j3pf.outlookbridge.domain.model.AttachmentRequestResult
+import dev.j3pf.outlookbridge.domain.model.AttachmentStatusResult
+import dev.j3pf.outlookbridge.domain.model.DownloadedBlob
 import dev.j3pf.outlookbridge.domain.model.MailMessage
+import dev.j3pf.outlookbridge.domain.model.MailSnapshotPage
+import dev.j3pf.outlookbridge.domain.model.MarkReadResult
 import dev.j3pf.outlookbridge.domain.model.NotificationOutboxEntry
 import dev.j3pf.outlookbridge.domain.model.RelayEvent
 import dev.j3pf.outlookbridge.domain.model.RelayEventPayload
 import dev.j3pf.outlookbridge.domain.model.EventsPage
 import dev.j3pf.outlookbridge.domain.model.WsServerFrame
 import kotlinx.coroutines.flow.Flow
+import java.io.File
 
 sealed interface RelayError {
     val message: String
@@ -60,7 +66,47 @@ interface RelayApiClient {
         deviceId: String,
         lastAckSeq: Long,
     ): RelayCallResult<AckReceipt>
+
+    suspend fun fetchMails(
+        baseUrl: String,
+        token: String,
+        includeDeleted: Boolean = false,
+        limit: Int = 500,
+        before: String? = null,
+        beforeSeq: Long? = null,
+    ): RelayCallResult<MailSnapshotPage> = unsupportedMailOperation()
+
+    suspend fun markMailRead(
+        baseUrl: String,
+        token: String,
+        mailKey: String,
+        read: Boolean = true,
+    ): RelayCallResult<MarkReadResult> = unsupportedMailOperation()
+
+    suspend fun requestAttachment(
+        baseUrl: String,
+        token: String,
+        mailKey: String,
+        attachmentId: String,
+    ): RelayCallResult<AttachmentRequestResult> = unsupportedMailOperation()
+
+    suspend fun fetchAttachmentStatus(
+        baseUrl: String,
+        token: String,
+        mailKey: String,
+        attachmentId: String,
+    ): RelayCallResult<AttachmentStatusResult> = unsupportedMailOperation()
+
+    suspend fun downloadBlob(
+        baseUrl: String,
+        token: String,
+        blobId: String,
+        destinationFile: File,
+    ): RelayCallResult<DownloadedBlob> = unsupportedMailOperation()
 }
+
+private fun <T> unsupportedMailOperation(): RelayCallResult<T> =
+    RelayCallResult.Failure(RelayError.NetworkFailure("This Relay API client does not support mail operations."))
 
 interface RelayWebSocketClient {
     fun connect(baseUrl: String, token: String): Flow<WsClientEvent>

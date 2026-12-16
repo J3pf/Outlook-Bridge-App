@@ -75,19 +75,140 @@ data class AckResponseDto(
 )
 
 @Serializable
+data class MailAttachmentDto(
+    val attachmentId: String,
+    val fileName: String,
+    val contentType: String,
+    val sizeBytes: Long? = null,
+    val index: Int? = null,
+    val isInline: Boolean? = null,
+    val downloadable: Boolean? = null,
+    val cached: Boolean = false,
+    val blobId: String? = null,
+)
+
+@Serializable
 data class MailReceivedPayloadDto(
-    val entryId: String,
-    val conversationId: String,
-    val folderName: String,
-    val subject: String,
-    val senderName: String,
-    val senderEmailAddress: String,
+    val entryId: String = "",
+    val conversationId: String = "",
+    val folderName: String = "",
+    val subject: String = "",
+    val senderName: String = "",
+    val senderEmailAddress: String = "",
+    val receivedTime: String = "",
+    val unread: Boolean = true,
+    val importance: Int = 0,
+    val attachmentsCount: Int = 0,
+    val body: String = "",
+    val bodyPreview: String = "",
+    val mailKey: String? = null,
+    val isNew: Boolean = true,
+    val notify: Boolean = true,
+    val attachments: List<MailAttachmentDto> = emptyList(),
+    val contentHash: String? = null,
+    val updatedSeq: Long? = null,
+    val updatedAt: String? = null,
+)
+
+@Serializable
+data class MailUpsertPayloadDto(
+    val mailKey: String = "",
+    val entryId: String = "",
+    val conversationId: String = "",
+    val folderName: String = "",
+    val subject: String = "",
+    val senderName: String = "",
+    val senderEmailAddress: String = "",
+    val receivedTime: String = "",
+    val unread: Boolean = false,
+    val importance: Int = 0,
+    val attachmentsCount: Int = 0,
+    val body: String = "",
+    val bodyPreview: String = "",
+    val isNew: Boolean = false,
+    val notify: Boolean = false,
+    val attachments: List<MailAttachmentDto> = emptyList(),
+    val deleted: Boolean = false,
+    val contentHash: String? = null,
+    val updatedSeq: Long? = null,
+    val updatedAt: String? = null,
+)
+
+@Serializable
+data class MailDeletePayloadDto(
+    val mailKey: String,
+    val entryId: String? = null,
+    val reason: String? = null,
+)
+
+@Serializable
+data class MailItemDto(
+    val mailKey: String,
+    val entryId: String? = null,
+    val conversationId: String? = null,
+    val folderName: String? = null,
+    val subject: String = "",
+    val senderName: String? = null,
+    val senderEmailAddress: String? = null,
     val receivedTime: String,
+    val unread: Boolean = false,
+    val isNew: Boolean = false,
+    val importance: JsonElement? = null,
+    val attachmentsCount: Int = 0,
+    val attachments: List<MailAttachmentDto> = emptyList(),
+    val body: String? = null,
+    val bodyPreview: String? = null,
+    val deleted: Boolean = false,
+    val contentHash: String = "",
+    val updatedSeq: Long = 0,
+    val updatedAt: String = "",
+)
+
+@Serializable
+data class MailSnapshotResponseDto(
+    val items: List<MailItemDto>,
+    val lastSeq: Long,
+)
+
+@Serializable
+data class MarkReadRequestDto(
+    val read: Boolean,
+)
+
+@Serializable
+data class MarkReadResponseDto(
+    val ok: Boolean,
+    val mailKey: String,
     val unread: Boolean,
-    val importance: Int,
-    val attachmentsCount: Int,
-    val body: String,
-    val bodyPreview: String,
+    val isNew: Boolean,
+    val commandId: String,
+    val updatedSeq: Long,
+)
+
+@Serializable
+data class AttachmentRequestResponseDto(
+    val ok: Boolean = true,
+    val status: String,
+    val blobId: String? = null,
+    val downloadUrl: String? = null,
+    val commandId: String? = null,
+    val mailKey: String? = null,
+    val attachmentId: String? = null,
+    val fileName: String? = null,
+    val contentType: String? = null,
+    val sizeBytes: Long? = null,
+)
+
+@Serializable
+data class AttachmentStatusResponseDto(
+    val status: String,
+    val blobId: String? = null,
+    val downloadUrl: String? = null,
+    val commandId: String? = null,
+    val error: String? = null,
+    val fileName: String? = null,
+    val contentType: String? = null,
+    val sizeBytes: Long? = null,
 )
 
 @Serializable
@@ -127,6 +248,14 @@ data class WsInboundFrame(
     val event: RelayEventDto? = null,
     val lastAckSeq: Long? = null,
     val error: String? = null,
+    val mailKey: String? = null,
+    val attachmentId: String? = null,
+    val blobId: String? = null,
+    val fileName: String? = null,
+    val contentType: String? = null,
+    val sizeBytes: Long? = null,
+    val downloadUrl: String? = null,
+    val commandId: String? = null,
 )
 
 @Serializable
