@@ -19,6 +19,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import dev.j3pf.outlookbridge.domain.model.CalendarTarget
+import dev.j3pf.outlookbridge.domain.model.MailAttachment
 import dev.j3pf.outlookbridge.i18n.localizedFor
 import dev.j3pf.outlookbridge.ui.screens.DiagnosticsScreen
 import dev.j3pf.outlookbridge.ui.screens.MailInboxScreen
@@ -55,6 +56,7 @@ fun OutlookBridgeRootContent(
     onOpenMail: (String) -> Unit,
     onCloseMailDetail: () -> Unit,
     onRefreshNow: () -> Unit,
+    onAttachmentClick: (String, MailAttachment) -> Unit = { _, _ -> },
 ) {
     val localizedContext = LocalContext.current.localizedFor(state.preferredLanguage)
     CompositionLocalProvider(LocalAppContext provides localizedContext) {
@@ -104,6 +106,7 @@ fun OutlookBridgeRootContent(
                     onOpenMail = onOpenMail,
                     onCloseMailDetail = onCloseMailDetail,
                     onRefreshNow = onRefreshNow,
+                    onAttachmentClick = onAttachmentClick,
                     modifier = contentModifier,
                 )
                 AppTab.MEETINGS -> MeetingsScreen(

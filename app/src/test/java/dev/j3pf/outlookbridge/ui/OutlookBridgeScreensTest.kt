@@ -5,14 +5,21 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.isToggleable
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import dev.j3pf.outlookbridge.domain.model.CalendarMapping
 import dev.j3pf.outlookbridge.domain.model.ConnectionState
+import dev.j3pf.outlookbridge.domain.model.MailAttachment
 import dev.j3pf.outlookbridge.domain.model.MailMessage
 import dev.j3pf.outlookbridge.domain.model.PermissionStatus
 import dev.j3pf.outlookbridge.domain.model.SyncDiagnostics
+import dev.j3pf.outlookbridge.sync.AttachmentDownloadState
+import dev.j3pf.outlookbridge.ui.AttachmentUiKey
+import dev.j3pf.outlookbridge.ui.MainUiState
 import dev.j3pf.outlookbridge.ui.screens.formatRelayTimestamp
 import dev.j3pf.outlookbridge.ui.theme.OutlookBridgeTheme
 import org.junit.Assert.assertEquals
@@ -20,6 +27,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import java.io.File
 
 @RunWith(RobolectricTestRunner::class)
 class OutlookBridgeScreensTest {
@@ -416,6 +424,108 @@ class OutlookBridgeScreensTest {
     }
 
     @Test
+    fun `inbox distinguishes new unread old unread and read mail`() {
+        val messages = listOf(
+            mail("new", unread = true, isNew = true),
+            mail("unread", unread = true, isNew = false),
+            mail("read", unread = false, isNew = false),
+        )
+        renderRoot(MainUiState(selectedTab = AppTab.INBOX, recentMail = messages))
+
+        composeRule.onNodeWithTag("mail-card-new").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("mail-new-badge-new", useUnmergedTree = true).assertIsDisplayed()
+        composeRule.onNodeWithTag("mail-unread-dot-new", useUnmergedTree = true).assertIsDisplayed()
+        composeRule.onNodeWithTag("mail-card-unread").performScrollTo().assertIsDisplayed()
+        assertEquals(0, composeRule.onAllNodesWithTag("mail-new-badge-unread", useUnmergedTree = true).fetchSemanticsNodes().size)
+        composeRule.onNodeWithTag("mail-unread-dot-unread", useUnmergedTree = true).assertIsDisplayed()
+    }
+
+    @Test
+    fun `read mail has muted styling without unread dot or new badge`() {
+        renderRoot(MainUiState(selectedTab = AppTab.INBOX, recentMail = listOf(mail("read", unread = false))))
+
+        composeRule.onNodeWithTag("mail-card-read").assertIsDisplayed()
+        assertEquals(0, composeRule.onAllNodesWithTag("mail-unread-dot-read", useUnmergedTree = true).fetchSemanticsNodes().size)
+        assertEquals(0, composeRule.onAllNodesWithTag("mail-new-badge-read", useUnmergedTree = true).fetchSemanticsNodes().size)
+    }
+
+    @Test
+    fun `english inbox uses NEW badge for new unread mail`() {
+        renderRoot(MainUiState(selectedTab = AppTab.INBOX, preferredLanguage = "en", recentMail = listOf(mail("new", true, true))))
+
+        composeRule.onNodeWithText("NEW", useUnmergedTree = true).assertIsDisplayed()
+        composeRule.onNodeWithTag("mail-unread-dot-new", useUnmergedTree = true).assertIsDisplayed()
+    }
+
+    @Test
+    fun `mail detail shows downloadable files hides inline files and shows unknown size`() {
+        val detail = mail("detail", unread = false).copy(
+            attachments = listOf(
+                MailAttachment("doc", "report.pdf", "application/pdf", sizeBytes = null, downloadable = true),
+                MailAttachment("estimate", "estimate.pdf", "application/pdf", sizeBytes = 1536L, downloadable = true),
+                MailAttachment("inline", "signature.png", "image/png", sizeBytes = 2048L, isInline = true, downloadable = true),
+                MailAttachment("blocked", "unavailable.exe", "application/octet-stream", downloadable = false),
+            ),
+        )
+        renderRoot(MainUiState(selectedTab = AppTab.INBOX, selectedMail = detail))
+
+        composeRule.onNodeWithText("report.pdf").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Tamaño desconocido").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("estimate.pdf").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("1,5 KB").performScrollTo().assertIsDisplayed()
+        assertEquals(0, composeRule.onAllNodesWithText("signature.png").fetchSemanticsNodes().size)
+        assertEquals(0, composeRule.onAllNodesWithText("unavailable.exe").fetchSemanticsNodes().size)
+        composeRule.onNodeWithText("Mostrar adjuntos en línea (1)").performScrollTo().performClick()
+        composeRule.onNodeWithText("signature.png").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun `attachment chip reflects idle loading pending ready and failed retry states`() {
+        val attachments = listOf(
+            MailAttachment("idle", "idle.txt", "text/plain", downloadable = true),
+            MailAttachment("loading", "loading.txt", "text/plain", downloadable = true),
+            MailAttachment("pending", "pending.txt", "text/plain", downloadable = true),
+            MailAttachment("ready", "ready.txt", "text/plain", downloadable = true),
+            MailAttachment("failed", "failed.txt", "text/plain", downloadable = true),
+        )
+        val mail = mail("attachment-mail", unread = false).copy(attachments = attachments)
+        val opened = mutableListOf<Pair<String, MailAttachment>>()
+        renderRoot(
+            MainUiState(
+                selectedTab = AppTab.INBOX,
+                selectedMail = mail,
+                attachmentStates = mapOf(
+                    AttachmentUiKey(mail.mailKey, "idle") to AttachmentDownloadState.Idle,
+                    AttachmentUiKey(mail.mailKey, "loading") to AttachmentDownloadState.Loading,
+                    AttachmentUiKey(mail.mailKey, "pending") to AttachmentDownloadState.Pending,
+                    AttachmentUiKey(mail.mailKey, "ready") to AttachmentDownloadState.Ready(
+                        File("ready.txt"), "ready.txt", "text/plain", 9L,
+                    ),
+                    AttachmentUiKey(mail.mailKey, "failed") to AttachmentDownloadState.Failed("relay failed"),
+                ),
+            ),
+            onAttachmentClick = { mailKey, attachment -> opened += mailKey to attachment },
+        )
+
+        composeRule.onNodeWithText("En la nube").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Descargando…").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("attachment-progress-loading", useUnmergedTree = true).assertIsDisplayed()
+        composeRule.onNodeWithText("Esperando disponibilidad…").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("attachment-progress-pending", useUnmergedTree = true).assertIsDisplayed()
+        composeRule.onNodeWithText("ready.txt").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Descargado").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("No se pudo descargar; toca para reintentar").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("attachment-chip-failed").performScrollTo().performClick()
+        assertEquals(listOf(mail.mailKey to attachments.last()), opened)
+    }
+
+    @Test
+    fun `relay URL placeholder illustrates reverse proxy subpath`() {
+        renderRoot(MainUiState(selectedTab = AppTab.SETUP))
+        composeRule.onNodeWithText("Ejemplo: https://drift.tailb029d8.ts.net/outlook").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
     fun `english strings render when selected regardless of device locale`() {
         val state = MainUiState(
             selectedTab = AppTab.SETUP,
@@ -449,5 +559,56 @@ class OutlookBridgeScreensTest {
 
         composeRule.onNodeWithText("Setup / Connection").assertIsDisplayed()
         composeRule.onNodeWithText("Test Reachability (/v1/healthz)").performScrollTo().assertIsDisplayed()
+    }
+
+    private fun mail(key: String, unread: Boolean, isNew: Boolean = false) = MailMessage(
+        eventId = key,
+        dedupeKey = key,
+        seq = 1L,
+        senderName = "Sender $key",
+        senderEmailAddress = "$key@example.com",
+        subject = "Subject $key",
+        receivedTime = "2026-12-15T10:00:00Z",
+        bodyPreview = "Preview",
+        body = "Body",
+        unread = unread,
+        importance = 0,
+        attachmentsCount = 0,
+        conversationId = "conversation-$key",
+        folderName = "Inbox",
+        mailKey = key,
+        isNew = isNew,
+    )
+
+    private fun renderRoot(
+        state: MainUiState,
+        onAttachmentClick: (String, MailAttachment) -> Unit = { _, _ -> },
+    ) {
+        composeRule.setContent {
+            OutlookBridgeTheme {
+                OutlookBridgeRootContent(
+                    state = state,
+                    onSelectTab = {},
+                    onRelayUrlChanged = {},
+                    onTokenInputChanged = {},
+                    onSaveConnectionConfig = {},
+                    onTestReachability = {},
+                    onValidateToken = {},
+                    onToggleBackgroundService = {},
+                    onToggleMailNotifications = {},
+                    onToggleCalendarSync = {},
+                    onToggleHideLockScreenPreview = {},
+                    onToggleTreatRelayZAsLocalTime = {},
+                    onRefreshCalendars = {},
+                    onSelectCalendar = {},
+                    onRequestNotificationPermission = {},
+                    onRequestCalendarPermissions = {},
+                    onOpenMail = {},
+                    onCloseMailDetail = {},
+                    onRefreshNow = {},
+                    onAttachmentClick = onAttachmentClick,
+                )
+            }
+        }
     }
 }

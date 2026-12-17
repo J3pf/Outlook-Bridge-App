@@ -92,6 +92,7 @@ fun SetupScreen(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                Text(appStr(R.string.setup_relay_url_hint), style = MaterialTheme.typography.bodySmall)
                 OutlinedTextField(
                     value = state.tokenInput,
                     onValueChange = onTokenInputChanged,

@@ -7,6 +7,7 @@ import dev.j3pf.outlookbridge.domain.model.CalendarTarget
 import dev.j3pf.outlookbridge.domain.model.ConnectionState
 import dev.j3pf.outlookbridge.domain.model.MailMessage
 import dev.j3pf.outlookbridge.domain.model.PermissionStatus
+import dev.j3pf.outlookbridge.sync.AttachmentDownloadState
 import dev.j3pf.outlookbridge.domain.model.SyncDiagnostics
 import dev.j3pf.outlookbridge.i18n.AppLocale
 
@@ -32,6 +33,8 @@ interface ServiceController {
     fun ensurePeriodicSync() = Unit
 }
 
+data class AttachmentUiKey(val mailKey: String, val attachmentId: String)
+
 data class MainUiState(
     val selectedTab: AppTab = AppTab.SETUP,
     val preferredLanguage: String = AppLocale.SPANISH,
@@ -55,6 +58,8 @@ data class MainUiState(
     val calendarPickerMessage: String? = null,
     val recentMail: List<MailMessage> = emptyList(),
     val selectedMail: MailMessage? = null,
+    val attachmentStates: Map<AttachmentUiKey, AttachmentDownloadState> = emptyMap(),
+    val attachmentOpenError: String? = null,
     val syncedMeetings: List<CalendarMapping> = emptyList(),
     val diagnostics: SyncDiagnostics = SyncDiagnostics(
         connectionState = ConnectionState.DISCONNECTED,

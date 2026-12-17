@@ -6,6 +6,8 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import dev.j3pf.outlookbridge.R
 import dev.j3pf.outlookbridge.domain.model.CalendarTarget
+import dev.j3pf.outlookbridge.domain.model.MailAttachment
+import dev.j3pf.outlookbridge.domain.model.MailMessage
 import dev.j3pf.outlookbridge.domain.model.PermissionStatus
 import dev.j3pf.outlookbridge.domain.ports.CalendarListResult
 import dev.j3pf.outlookbridge.domain.ports.CalendarSyncAdapter
@@ -18,21 +20,31 @@ import dev.j3pf.outlookbridge.domain.ports.TokenStore
 import dev.j3pf.outlookbridge.domain.rules.RelayUrlValidator
 import dev.j3pf.outlookbridge.domain.rules.UrlValidationError
 import dev.j3pf.outlookbridge.domain.rules.UrlValidationResult
+import dev.j3pf.outlookbridge.sync.AttachmentDownloadManager
+import dev.j3pf.outlookbridge.sync.AttachmentDownloadState
 import dev.j3pf.outlookbridge.sync.SyncCoordinator
 import dev.j3pf.outlookbridge.sync.SyncCycleResult
 import dev.j3pf.outlookbridge.i18n.AppLocale
 import dev.j3pf.outlookbridge.i18n.localizedFor
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.io.File
 import java.util.Locale
+
+data class AttachmentOpenEvent(val file: File, val contentType: String)
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class OutlookBridgeViewModel(
@@ -44,11 +56,15 @@ class OutlookBridgeViewModel(
     private val serviceController: ServiceController,
     initialPermissions: PermissionStatus,
     private val appContext: Context? = null,
+    private val attachmentDownloadManager: AttachmentDownloadManager? = null,
 ) : ViewModel() {
 
     private val selectedMailId = MutableStateFlow<String?>(null)
+    private val attachmentOpenChannel = Channel<AttachmentOpenEvent>(Channel.BUFFERED)
+    private var attachmentStateJob: Job? = null
     private val _uiState = MutableStateFlow(MainUiState(permissionStatus = initialPermissions))
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
+    val attachmentOpenEvents = attachmentOpenChannel.receiveAsFlow()
 
     init {
         viewModelScope.launch {
@@ -85,6 +101,7 @@ class OutlookBridgeViewModel(
                         diagnostics = diagnostics,
                     )
                 }
+                observeAttachmentStates(selectedMail)
             }
         }
     }
@@ -355,9 +372,55 @@ class OutlookBridgeViewModel(
         _uiState.update { it.copy(permissionStatus = status) }
     }
 
-    fun openMailDetail(eventId: String) {
-        selectedMailId.value = eventId
-        _uiState.update { it.copy(selectedTab = AppTab.INBOX) }
+    fun openMailDetail(mailKey: String) {
+        selectedMailId.value = mailKey
+        _uiState.update { it.copy(selectedTab = AppTab.INBOX, attachmentOpenError = null) }
+        viewModelScope.launch {
+            val mail = localEventStore.observeMailById(mailKey).first()
+            syncCoordinator.markMailAsRead(mail?.mailKey ?: mailKey)
+        }
+    }
+
+    fun onAttachmentClick(mailKey: String, attachment: MailAttachment) {
+        val manager = attachmentDownloadManager ?: return
+        _uiState.update { it.copy(attachmentOpenError = null) }
+        viewModelScope.launch {
+            when (val result = manager.requestAndDownload(mailKey, attachment)) {
+                is AttachmentDownloadState.Ready -> attachmentOpenChannel.send(
+                    AttachmentOpenEvent(result.file, result.contentType),
+                )
+                AttachmentDownloadState.Idle,
+                AttachmentDownloadState.Loading,
+                AttachmentDownloadState.Pending,
+                is AttachmentDownloadState.Failed -> Unit
+            }
+        }
+    }
+
+    fun reportAttachmentOpenError() {
+        _uiState.update { it.copy(attachmentOpenError = str(R.string.attachment_open_failed)) }
+    }
+
+    private fun observeAttachmentStates(mail: MailMessage?) {
+        attachmentStateJob?.cancel()
+        val manager = attachmentDownloadManager
+        val attachments = mail?.attachments?.filter { it.downloadable == true }.orEmpty()
+        if (manager == null || mail == null || attachments.isEmpty()) {
+            _uiState.update { it.copy(attachmentStates = emptyMap()) }
+            return
+        }
+        attachmentStateJob = viewModelScope.launch {
+            val stateFlows = attachments.map { attachment ->
+                manager.stateFor(mail.mailKey, attachment.attachmentId)
+            }
+            combine(stateFlows) { states ->
+                attachments.mapIndexed { index, attachment ->
+                    AttachmentUiKey(mail.mailKey, attachment.attachmentId) to states[index]
+                }.toMap()
+            }.collect { states ->
+                _uiState.update { it.copy(attachmentStates = states) }
+            }
+        }
     }
 
     fun closeMailDetail() {
@@ -386,6 +449,7 @@ class OutlookBridgeViewModel(
         private val serviceController: ServiceController,
         private val initialPermissions: PermissionStatus,
         private val appContext: Context? = null,
+        private val attachmentDownloadManager: AttachmentDownloadManager? = null,
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -398,6 +462,7 @@ class OutlookBridgeViewModel(
                 serviceController = serviceController,
                 initialPermissions = initialPermissions,
                 appContext = appContext,
+                attachmentDownloadManager = attachmentDownloadManager,
             ) as T
         }
     }

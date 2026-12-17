@@ -10,6 +10,7 @@
     <string name="setup_endpoint_card_title">Endpoint del Relay y token</string>
     <string name="setup_relay_url_label">URL base del Relay (https://...)</string>
     <string name="setup_relay_url_placeholder">https://relay.example/</string>
+    <string name="setup_relay_url_hint">Ejemplo: https://drift.tailb029d8.ts.net/outlook</string>
     <string name="setup_token_replace_label">Reemplazar token móvil (guardado)</string>
     <string name="setup_token_label">Token móvil Bearer</string>
     <string name="setup_save_config">Guardar configuración</string>
@@ -48,6 +49,21 @@
     <string name="inbox_from">De: %1$s &lt;%2$s&gt;</string>
     <string name="inbox_received">Recibido: %1$s</string>
     <string name="inbox_folder_seq">Carpeta: %1$s • Seq: %2$d</string>
+    <string name="mail_badge_new">NUEVO</string>
+    <string name="mail_status_new_unread">Nuevo · Sin leer</string>
+    <string name="mail_status_unread">Sin leer</string>
+    <string name="mail_status_read">Leído</string>
+    <string name="attachment_section">Adjuntos</string>
+    <string name="attachment_unknown_size">Tamaño desconocido</string>
+    <string name="attachment_size_bytes">%1$d B</string>
+    <string name="attachment_show_inline">Mostrar adjuntos en línea (%1$d)</string>
+    <string name="attachment_hide_inline">Ocultar adjuntos en línea</string>
+    <string name="attachment_status_downloaded">Descargado</string>
+    <string name="attachment_status_cloud">En la nube</string>
+    <string name="attachment_status_loading">Descargando…</string>
+    <string name="attachment_status_pending">Esperando disponibilidad…</string>
+    <string name="attachment_status_failed">No se pudo descargar; toca para reintentar</string>
+    <string name="attachment_open_failed">No hay una aplicación disponible para abrir este archivo.</string>
 
     <string name="meetings_title">Reuniones sincronizadas</string>
     <string name="meetings_target_calendar">Calendario de destino: %1$s</string>
