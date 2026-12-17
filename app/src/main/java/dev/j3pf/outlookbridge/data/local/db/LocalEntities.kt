@@ -19,7 +19,10 @@ data class SeenEventEntity(
     val appliedAt: String,
 )
 
-@Entity(tableName = "mail_messages")
+@Entity(
+    tableName = "mail_messages",
+    indices = [Index(value = ["entryId"])],
+)
 data class MailMessageEntity(
     @PrimaryKey val mailKey: String,
     val eventId: String,

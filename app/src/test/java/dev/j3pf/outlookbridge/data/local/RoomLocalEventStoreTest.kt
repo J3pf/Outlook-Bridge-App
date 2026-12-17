@@ -571,6 +571,158 @@ class RoomLocalEventStoreTest {
         assertEquals(listOf("evt-newest", "evt-middle", "evt-old"), ordered.map { it.eventId })
     }
 
+    @Test
+    fun `mailKey and entryId mismatches across snapshot events and delete consolidate without duplicates`() = runBlocking {
+        val store = newStore()
+        // 1. Snapshot arrives first with canonical key "entry:e-100"
+        store.upsertMailSnapshot(
+            listOf(
+                mailItem(mailKey = "entry:e-100", updatedSeq = 5L, unread = true, isNew = true, subject = "Snapshot first")
+                    .copy(entryId = "e-100"),
+            ),
+            lastSeq = 5L,
+        )
+        // 2. Fallback mail.received arrives without mailKey (keyed by entryId "e-100")
+        val fallbackEvent = mailEvent(6L, "evt-e100", "dedupe-e100").copy(
+            payload = (mailEvent(6L, "evt-e100", "dedupe-e100").payload as RelayEventPayload.MailReceived)
+                .copy(entryId = "e-100", mailKey = "", subject = "Updated via event", updatedSeq = 6L),
+        )
+        store.applyEventsAtomically(listOf(fallbackEvent), advanceCursor = true)
+
+        val rowsAfterEvent = store.observeRecentMail(10).first()
+        assertEquals(1, rowsAfterEvent.size)
+        assertEquals("entry:e-100", rowsAfterEvent.single().mailKey)
+        assertEquals("Updated via event", rowsAfterEvent.single().subject)
+        assertEquals("entry:e-100", database!!.notificationOutboxDao().getByEventId("evt-e100")!!.mailKey)
+
+        // 3. Mark read on canonical key then receive stale fallback upsert — stays read & 1 row
+        store.markMailReadOptimistic("entry:e-100")
+        // 4. Delete by entryId-only payload deletes the canonical row
+        val deleteEvent = RelayEvent(
+            seq = 7L,
+            eventId = "evt-del-e100",
+            dedupeKey = "dedupe-del-e100",
+            type = RelayEventType.MailDelete,
+            occurredAt = "2026-01-01T10:05:00Z",
+            receivedAt = "2026-01-01T10:05:01Z",
+            payload = RelayEventPayload.MailDelete(mailKey = "", entryId = "e-100"),
+        )
+        store.applyEventsAtomically(listOf(deleteEvent), advanceCursor = true)
+        assertTrue(store.observeRecentMail(10).first().isEmpty())
+        assertTrue(store.observeMailByKey("entry:e-100").first()!!.deleted)
+        assertEquals(1, database!!.mailMessageDao().count())
+    }
+
+    @Test
+    fun `stale upsert and tombstone guards hold when same mailKey has different entryId`() = runBlocking {
+        val store = newStore()
+        store.upsertMailSnapshot(
+            listOf(
+                mailItem(mailKey = "stable-key", updatedSeq = 10L, unread = false, isNew = false, subject = "Newer")
+                    .copy(entryId = "entry-new-folder"),
+            ),
+            lastSeq = 10L,
+        )
+        val staleDifferentEntry = RelayEvent(
+            seq = 11L,
+            eventId = "evt-stale-move",
+            dedupeKey = "dedupe-stale-move",
+            type = RelayEventType.MailUpsert,
+            occurredAt = "2026-01-01T10:01:00Z",
+            receivedAt = "2026-01-01T10:01:01Z",
+            payload = RelayEventPayload.MailUpsert(
+                mailKey = "stable-key",
+                entryId = "entry-old-folder",
+                subject = "STALE",
+                receivedTime = "2026-01-01T09:59:00Z",
+                updatedSeq = 3L,
+            ),
+        )
+        store.applyEventsAtomically(listOf(staleDifferentEntry), advanceCursor = true)
+        assertEquals("Newer", store.observeMailByKey("stable-key").first()!!.subject)
+
+        val deleteEvent = RelayEvent(
+            seq = 12L,
+            eventId = "evt-delete-stable",
+            dedupeKey = "dedupe-delete-stable",
+            type = RelayEventType.MailDelete,
+            occurredAt = "2026-01-01T10:02:00Z",
+            receivedAt = "2026-01-01T10:02:01Z",
+            payload = RelayEventPayload.MailDelete(mailKey = "stable-key", entryId = "entry-new-folder"),
+        )
+        store.applyEventsAtomically(listOf(deleteEvent), advanceCursor = true)
+        store.applyEventsAtomically(listOf(staleDifferentEntry.copy(eventId = "evt-resurrect", dedupeKey = "dedupe-resurrect")), advanceCursor = true)
+        assertTrue(store.observeRecentMail(10).first().isEmpty())
+        assertTrue(store.observeMailByKey("stable-key").first()!!.deleted)
+    }
+
+    @Test
+    fun `migration 2 to 3 deduplicates existing mail_messages sharing entryId and updates outbox pointers`() {
+        val dbFile = File(System.getProperty("java.io.tmpdir"), "mig23-${UUID.randomUUID().toString().take(8)}.db")
+        val helper = FrameworkSQLiteOpenHelperFactory().create(
+            SupportSQLiteOpenHelper.Configuration.builder(context)
+                .name(dbFile.absolutePath)
+                .callback(object : SupportSQLiteOpenHelper.Callback(2) {
+                    override fun onCreate(database: SupportSQLiteDatabase) {
+                        database.execSQL(
+                            """CREATE TABLE mail_messages (
+                                `mailKey` TEXT NOT NULL, `eventId` TEXT NOT NULL, `dedupeKey` TEXT NOT NULL,
+                                `seq` INTEGER NOT NULL, `entryId` TEXT, `conversationId` TEXT,
+                                `folderName` TEXT, `senderName` TEXT, `senderEmailAddress` TEXT,
+                                `subject` TEXT NOT NULL, `receivedTime` TEXT NOT NULL, `bodyPreview` TEXT,
+                                `body` TEXT, `unread` INTEGER NOT NULL, `isNew` INTEGER NOT NULL,
+                                `importance` INTEGER, `attachmentsCount` INTEGER NOT NULL,
+                                `attachmentsJson` TEXT NOT NULL, `contentHash` TEXT NOT NULL,
+                                `updatedSeq` INTEGER NOT NULL, `updatedAt` TEXT NOT NULL,
+                                `deleted` INTEGER NOT NULL, PRIMARY KEY(`mailKey`)
+                            )""".trimIndent(),
+                        )
+                        database.execSQL(
+                            """CREATE TABLE notification_outbox (
+                                `eventId` TEXT NOT NULL, `notificationId` INTEGER NOT NULL,
+                                `senderDisplay` TEXT NOT NULL, `subject` TEXT NOT NULL,
+                                `bodyPreview` TEXT NOT NULL, `body` TEXT NOT NULL,
+                                `receivedTime` TEXT NOT NULL, `status` TEXT NOT NULL,
+                                `mailKey` TEXT NOT NULL DEFAULT '', PRIMARY KEY(`eventId`)
+                            )""".trimIndent(),
+                        )
+                        database.execSQL(
+                            """CREATE TABLE pending_mark_read (
+                                `mailKey` TEXT NOT NULL, `read` INTEGER NOT NULL,
+                                `queuedAt` TEXT NOT NULL, `attempts` INTEGER NOT NULL DEFAULT 0,
+                                `lastError` TEXT, PRIMARY KEY(`mailKey`)
+                            )""".trimIndent(),
+                        )
+                        database.execSQL(
+                            """INSERT INTO mail_messages VALUES
+                                ('dup-entry', 'evt-1', 'd-1', 1, 'dup-entry', NULL, 'Inbox', 'S', 's@e', 'Subj', '2026-01-01T09:00:00Z', 'P', 'B', 1, 1, 1, 0, '[]', 'h1', 1, '2026-01-01T09:00:01Z', 0),
+                                ('entry:dup-entry', 'snapshot:entry:dup-entry', 'snapshot:entry:dup-entry:2', 2, 'dup-entry', NULL, 'Inbox', 'S', 's@e', 'Subj', '2026-01-01T09:00:00Z', 'P', 'B', 1, 0, 1, 0, '[]', 'h2', 2, '2026-01-01T09:01:00Z', 0)""".trimIndent(),
+                        )
+                        database.execSQL(
+                            "INSERT INTO notification_outbox VALUES ('evt-1', 1001, 'S', 'Subj', 'P', 'B', '2026-01-01T09:00:00Z', 'POSTED', 'dup-entry')",
+                        )
+                        database.execSQL(
+                            "INSERT INTO pending_mark_read VALUES ('dup-entry', 1, '2026-01-01T09:02:00Z', 0, NULL)",
+                        )
+                    }
+
+                    override fun onUpgrade(database: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+                })
+                .build(),
+        )
+        try {
+            val db = helper.writableDatabase
+            OutlookBridgeDatabase.MIGRATION_2_3.migrate(db)
+            assertEquals(1, db.query("SELECT COUNT(*) FROM mail_messages").use { it.moveToFirst(); it.getInt(0) })
+            assertEquals("entry:dup-entry", db.query("SELECT mailKey FROM mail_messages").use { it.moveToFirst(); it.getString(0) })
+            assertEquals("entry:dup-entry", db.query("SELECT mailKey FROM notification_outbox WHERE eventId = 'evt-1'").use { it.moveToFirst(); it.getString(0) })
+            assertEquals("entry:dup-entry", db.query("SELECT mailKey FROM pending_mark_read").use { it.moveToFirst(); it.getString(0) })
+        } finally {
+            helper.close()
+            dbFile.delete()
+        }
+    }
+
     private fun mailItem(
         mailKey: String,
         updatedSeq: Long,

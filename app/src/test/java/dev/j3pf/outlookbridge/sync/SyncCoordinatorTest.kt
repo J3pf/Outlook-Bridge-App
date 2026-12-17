@@ -732,6 +732,47 @@ class SyncCoordinatorTest {
         assertEquals(0, notificationDispatcher.relayStatusUpdates.size)
     }
 
+    @Test
+    fun `first sync deduplicates identical mail across events snapshot retries and mailKey entryId formats`() = runTest {
+        val rawEntryId = "AAMk-first-sync-1"
+        val receivedWithoutMailKey = mailEvent(1L, "evt-first-1", "dedupe-first-1").copy(
+            payload = (mailEvent(1L, "evt-first-1", "dedupe-first-1").payload as RelayEventPayload.MailReceived)
+                .copy(entryId = rawEntryId, mailKey = "", subject = "First sync welcome", updatedSeq = 1L),
+        )
+        val receivedSecondEventSameEntry = mailEvent(2L, "evt-first-2", "dedupe-first-2").copy(
+            payload = (mailEvent(2L, "evt-first-2", "dedupe-first-2").payload as RelayEventPayload.MailReceived)
+                .copy(entryId = " $rawEntryId ", mailKey = " $rawEntryId ", subject = "First sync welcome", updatedSeq = 2L),
+        )
+        apiClient.pagesBySinceSeq[0L] = RelayCallResult.Success(
+            EventsPage(listOf(receivedWithoutMailKey, receivedSecondEventSameEntry), hasMore = false, lastSeq = 2L),
+        )
+        val canonicalSnapshotItem = mailItem("entry:$rawEntryId", updatedSeq = 2L).copy(
+            entryId = rawEntryId,
+            subject = "First sync welcome",
+            unread = true,
+            isNew = true,
+        )
+        apiClient.mailSnapshotPages[null to null] = RelayCallResult.Success(
+            MailSnapshotPage(
+                items = listOf(
+                    canonicalSnapshotItem,
+                    canonicalSnapshotItem.copy(mailKey = " entry:$rawEntryId "),
+                ),
+                lastSeq = 2L,
+            ),
+        )
+
+        val firstSync = coordinator.refreshNow(triggerCalendarSnapshot = false)
+        val retrySync = coordinator.refreshNow(triggerCalendarSnapshot = false)
+
+        assertTrue(firstSync is SyncCycleResult.Success)
+        assertTrue(retrySync is SyncCycleResult.Success)
+        val inbox = localEventStore.observeRecentMail(100).first()
+        assertEquals(1, inbox.size)
+        assertEquals("entry:$rawEntryId", inbox.single().mailKey)
+        assertEquals("First sync welcome", inbox.single().subject)
+    }
+
     private fun mailItem(mailKey: String, updatedSeq: Long) = dev.j3pf.outlookbridge.domain.model.MailItem(
         mailKey = mailKey,
         entryId = mailKey,

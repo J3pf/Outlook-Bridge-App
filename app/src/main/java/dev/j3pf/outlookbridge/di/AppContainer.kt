@@ -59,7 +59,10 @@ class AppContainer(context: Context) {
             appContext,
             OutlookBridgeDatabase::class.java,
             "outlook_bridge.db",
-        ).addMigrations(OutlookBridgeDatabase.MIGRATION_1_2).build()
+        ).addMigrations(
+            OutlookBridgeDatabase.MIGRATION_1_2,
+            OutlookBridgeDatabase.MIGRATION_2_3,
+        ).build()
     }
 
     val calendarMappingRepository: RoomCalendarMappingRepository by lazy {

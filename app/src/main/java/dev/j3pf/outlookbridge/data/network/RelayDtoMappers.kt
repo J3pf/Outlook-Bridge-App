@@ -69,7 +69,7 @@ internal fun RelayEventDto.toDomain(json: Json): RelayEvent {
                 attachmentsCount = dto.attachmentsCount,
                 body = dto.body,
                 bodyPreview = dto.bodyPreview,
-                mailKey = dto.mailKey ?: dto.entryId,
+                mailKey = dto.mailKey?.trim()?.takeIf { it.isNotEmpty() } ?: dto.entryId.trim(),
                 isNew = dto.isNew,
                 notify = dto.notify,
                 attachments = dto.attachments.map(MailAttachmentDto::toDomain),
@@ -81,7 +81,7 @@ internal fun RelayEventDto.toDomain(json: Json): RelayEvent {
         eventType == RelayEventType.MailUpsert -> {
             val dto = json.decodeFromJsonElement<MailUpsertPayloadDto>(payload)
             RelayEventPayload.MailUpsert(
-                mailKey = dto.mailKey.ifBlank { dto.entryId },
+                mailKey = dto.mailKey.trim().ifBlank { dto.entryId.trim() },
                 entryId = dto.entryId,
                 conversationId = dto.conversationId,
                 folderName = dto.folderName,
@@ -105,7 +105,7 @@ internal fun RelayEventDto.toDomain(json: Json): RelayEvent {
         }
         eventType == RelayEventType.MailDelete -> {
             val dto = json.decodeFromJsonElement<MailDeletePayloadDto>(payload)
-            RelayEventPayload.MailDelete(dto.mailKey, dto.entryId, dto.reason)
+            RelayEventPayload.MailDelete(dto.mailKey.trim(), dto.entryId?.trim()?.takeIf { it.isNotEmpty() }, dto.reason)
         }
         eventType == RelayEventType.CalendarUpsert -> {
             val dto = json.decodeFromJsonElement<CalendarUpsertPayloadDto>(payload)
@@ -153,8 +153,8 @@ internal fun MailSnapshotResponseDto.toDomain() = MailSnapshotPage(
 )
 
 private fun MailItemDto.toDomain() = MailItem(
-    mailKey = mailKey,
-    entryId = entryId,
+    mailKey = mailKey.trim(),
+    entryId = entryId?.trim()?.takeIf { it.isNotEmpty() },
     conversationId = conversationId,
     folderName = folderName,
     subject = subject,

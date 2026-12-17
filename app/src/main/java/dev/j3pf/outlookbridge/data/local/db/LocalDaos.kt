@@ -39,6 +39,15 @@ interface MailMessageDao {
     @Query("SELECT * FROM mail_messages WHERE mailKey = :mailKey LIMIT 1")
     suspend fun getByMailKey(mailKey: String): MailMessageEntity?
 
+    @Query("SELECT * FROM mail_messages WHERE entryId = :entryId")
+    suspend fun getByEntryId(entryId: String): List<MailMessageEntity>
+
+    @Query("SELECT * FROM mail_messages WHERE mailKey IN (:keys)")
+    suspend fun getByMailKeys(keys: List<String>): List<MailMessageEntity>
+
+    @Query("DELETE FROM mail_messages WHERE mailKey = :mailKey")
+    suspend fun deleteByMailKey(mailKey: String)
+
     @Query("UPDATE mail_messages SET unread = 0, isNew = 0 WHERE mailKey = :mailKey")
     suspend fun markRead(mailKey: String)
 
@@ -56,6 +65,9 @@ interface PendingMarkReadDao {
 
     @Query("SELECT * FROM pending_mark_read WHERE mailKey = :mailKey LIMIT 1")
     suspend fun getByMailKey(mailKey: String): PendingMarkReadEntity?
+
+    @Query("SELECT * FROM pending_mark_read WHERE mailKey IN (:keys)")
+    suspend fun getByMailKeys(keys: List<String>): List<PendingMarkReadEntity>
 
     @Query("SELECT * FROM pending_mark_read ORDER BY queuedAt, mailKey")
     suspend fun getPending(): List<PendingMarkReadEntity>
@@ -98,6 +110,12 @@ interface NotificationOutboxDao {
 
     @Query("SELECT notificationId FROM notification_outbox WHERE mailKey = :mailKey AND status != 'SKIPPED'")
     suspend fun getNotificationIdsForMailKey(mailKey: String): List<Int>
+
+    @Query("SELECT EXISTS(SELECT 1 FROM notification_outbox WHERE mailKey = :mailKey AND status != 'SKIPPED')")
+    suspend fun existsForMailKey(mailKey: String): Boolean
+
+    @Query("UPDATE notification_outbox SET mailKey = :targetMailKey WHERE mailKey = :sourceMailKey")
+    suspend fun reassignMailKey(sourceMailKey: String, targetMailKey: String)
 
     @Query("UPDATE notification_outbox SET status = 'POSTED' WHERE eventId = :eventId")
     suspend fun markPosted(eventId: String)

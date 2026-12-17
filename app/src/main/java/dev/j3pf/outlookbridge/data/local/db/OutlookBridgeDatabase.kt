@@ -14,7 +14,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         NotificationOutboxEntity::class,
         SyncStateEntity::class,
     ],
-    version = 2,
+    version = 3,
     exportSchema = true,
 )
 abstract class OutlookBridgeDatabase : RoomDatabase() {
@@ -110,6 +110,91 @@ abstract class OutlookBridgeDatabase : RoomDatabase() {
                         `lastError` TEXT,
                         PRIMARY KEY(`mailKey`)
                     )""".trimIndent(),
+                )
+            }
+        }
+
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL(
+                    "UPDATE mail_messages SET entryId = NULLIF(TRIM(entryId), '') WHERE entryId IS NOT NULL",
+                )
+                // Reassign notification_outbox & pending_mark_read pointers to the winning mailKey per non-empty entryId.
+                database.execSQL(
+                    """UPDATE notification_outbox
+                    SET mailKey = COALESCE((
+                        SELECT winner.mailKey FROM mail_messages AS current
+                        JOIN mail_messages AS winner ON winner.entryId = current.entryId
+                        WHERE current.mailKey = notification_outbox.mailKey
+                            AND current.entryId IS NOT NULL AND current.entryId != ''
+                        ORDER BY
+                            (winner.mailKey != winner.entryId) DESC,
+                            winner.updatedSeq DESC,
+                            winner.seq DESC,
+                            winner.mailKey DESC
+                        LIMIT 1
+                    ), mailKey)
+                    WHERE mailKey != ''""".trimIndent(),
+                )
+                database.execSQL(
+                    """DELETE FROM pending_mark_read
+                    WHERE EXISTS (
+                        SELECT 1 FROM mail_messages AS current
+                        JOIN mail_messages AS winner ON winner.entryId = current.entryId
+                        WHERE current.mailKey = pending_mark_read.mailKey
+                            AND current.entryId IS NOT NULL AND current.entryId != ''
+                            AND winner.mailKey != current.mailKey
+                            AND (
+                                (winner.mailKey != winner.entryId AND current.mailKey = current.entryId)
+                                OR (
+                                    (winner.mailKey != winner.entryId) = (current.mailKey != current.entryId)
+                                    AND (
+                                        winner.updatedSeq > current.updatedSeq
+                                        OR (winner.updatedSeq = current.updatedSeq AND winner.seq > current.seq)
+                                        OR (winner.updatedSeq = current.updatedSeq AND winner.seq = current.seq AND winner.mailKey > current.mailKey)
+                                    )
+                                )
+                            )
+                            AND EXISTS (SELECT 1 FROM pending_mark_read AS keep WHERE keep.mailKey = winner.mailKey)
+                    )""".trimIndent(),
+                )
+                database.execSQL(
+                    """UPDATE pending_mark_read
+                    SET mailKey = COALESCE((
+                        SELECT winner.mailKey FROM mail_messages AS current
+                        JOIN mail_messages AS winner ON winner.entryId = current.entryId
+                        WHERE current.mailKey = pending_mark_read.mailKey
+                            AND current.entryId IS NOT NULL AND current.entryId != ''
+                        ORDER BY
+                            (winner.mailKey != winner.entryId) DESC,
+                            winner.updatedSeq DESC,
+                            winner.seq DESC,
+                            winner.mailKey DESC
+                        LIMIT 1
+                    ), mailKey)""".trimIndent(),
+                )
+                database.execSQL(
+                    """DELETE FROM mail_messages
+                    WHERE entryId IS NOT NULL AND entryId != ''
+                        AND EXISTS (
+                            SELECT 1 FROM mail_messages AS winner
+                            WHERE winner.entryId = mail_messages.entryId
+                                AND winner.mailKey != mail_messages.mailKey
+                                AND (
+                                    (winner.mailKey != winner.entryId AND mail_messages.mailKey = mail_messages.entryId)
+                                    OR (
+                                        (winner.mailKey != winner.entryId) = (mail_messages.mailKey != mail_messages.entryId)
+                                        AND (
+                                            winner.updatedSeq > mail_messages.updatedSeq
+                                            OR (winner.updatedSeq = mail_messages.updatedSeq AND winner.seq > mail_messages.seq)
+                                            OR (winner.updatedSeq = mail_messages.updatedSeq AND winner.seq = mail_messages.seq AND winner.mailKey > mail_messages.mailKey)
+                                        )
+                                    )
+                                )
+                        )""".trimIndent(),
+                )
+                database.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_mail_messages_entryId` ON `mail_messages` (`entryId`)",
                 )
             }
         }

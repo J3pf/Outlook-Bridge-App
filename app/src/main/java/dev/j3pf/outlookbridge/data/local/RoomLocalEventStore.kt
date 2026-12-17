@@ -85,21 +85,22 @@ class RoomLocalEventStore(
             when (event.type) {
                 RelayEventType.MailReceived -> {
                     val payload = event.payload as? RelayEventPayload.MailReceived ?: return@forEach
-                    val mailKey = payload.mailKey.ifBlank { payload.entryId }
-                    val mail = payload.toEntity(event, mailKey)
-                    upsertMailEntity(mail)
-                    if (payload.isNew && payload.notify) {
+                    val rawMailKey = payload.mailKey.trim().ifBlank { payload.entryId.trim() }
+                    if (rawMailKey.isBlank()) return@forEach
+                    val mail = payload.toEntity(event, rawMailKey)
+                    val canonicalMailKey = upsertMailEntity(mail)
+                    if (payload.isNew && payload.notify && !notificationOutbox.existsForMailKey(canonicalMailKey)) {
                         val senderDisplay = payload.senderName.ifBlank { payload.senderEmailAddress }
                         val notification = NotificationOutboxEntity(
                             eventId = event.eventId,
-                            notificationId = NotificationIdGenerator.forMailKey(mailKey),
+                            notificationId = NotificationIdGenerator.forMailKey(canonicalMailKey),
                             senderDisplay = senderDisplay,
                             subject = payload.subject,
                             bodyPreview = payload.bodyPreview,
                             body = payload.body,
                             receivedTime = payload.receivedTime,
                             status = NotificationOutboxStatus.PENDING.name,
-                            mailKey = mailKey,
+                            mailKey = canonicalMailKey,
                         )
                         if (notificationOutbox.insert(notification) != -1L) {
                             pendingNotifications += notification.toDomain()
@@ -108,9 +109,9 @@ class RoomLocalEventStore(
                 }
                 RelayEventType.MailUpsert -> {
                     val payload = event.payload as? RelayEventPayload.MailUpsert ?: return@forEach
-                    val mailKey = payload.mailKey.ifBlank { payload.entryId }
-                    if (mailKey.isBlank()) return@forEach
-                    val mail = payload.toEntity(event, mailKey)
+                    val rawMailKey = payload.mailKey.trim().ifBlank { payload.entryId.trim() }
+                    if (rawMailKey.isBlank()) return@forEach
+                    val mail = payload.toEntity(event, rawMailKey)
                     if (payload.deleted) {
                         markMailDeleted(mail.mailKey, event, payload.entryId)
                     } else {
@@ -119,8 +120,8 @@ class RoomLocalEventStore(
                 }
                 RelayEventType.MailDelete -> {
                     val payload = event.payload as? RelayEventPayload.MailDelete ?: return@forEach
-                    val mailKey = payload.mailKey.ifBlank { payload.entryId.orEmpty() }
-                    if (mailKey.isNotBlank()) markMailDeleted(mailKey, event, payload.entryId)
+                    val rawMailKey = payload.mailKey.trim().ifBlank { payload.entryId?.trim().orEmpty() }
+                    if (rawMailKey.isNotBlank()) markMailDeleted(rawMailKey, event, payload.entryId)
                 }
                 RelayEventType.CalendarUpsert -> {
                     (event.payload as? RelayEventPayload.CalendarUpsert)?.let { payload ->
@@ -168,8 +169,8 @@ class RoomLocalEventStore(
     override suspend fun upsertMailSnapshot(items: List<MailItem>, lastSeq: Long?) {
         database.withTransaction {
             items.forEach { item ->
-                val existing = mailMessages.getByMailKey(item.mailKey)
-                upsertMailEntity(item.toEntity(existing))
+                if (item.mailKey.isBlank()) return@forEach
+                upsertMailEntity(item.toEntity(existing = null))
             }
         }
     }
@@ -303,22 +304,102 @@ class RoomLocalEventStore(
     override fun observeDiagnosticsSnapshot(): Flow<LocalDiagnosticsSnapshot> =
         syncState.observe().map { (it ?: SyncStateEntity()).toDiagnostics() }
 
-    private suspend fun upsertMailEntity(incoming: MailMessageEntity) {
-        val current = mailMessages.getByMailKey(incoming.mailKey)
-        if (current != null && incoming.updatedSeq < current.updatedSeq) return
-        if (current?.deleted == true && !incoming.deleted && incoming.updatedSeq <= current.updatedSeq) return
-        val pendingRead = pendingMarkReads.getByMailKey(incoming.mailKey)?.read == true
-        mailMessages.upsert(
-            if (pendingRead) incoming.copy(unread = false, isNew = false) else incoming,
+    private suspend fun upsertMailEntity(incoming: MailMessageEntity): String {
+        val normalizedIncoming = incoming.copy(
+            mailKey = incoming.mailKey.trim(),
+            entryId = incoming.entryId?.trim()?.takeIf { it.isNotEmpty() },
         )
+        val matches = findMatchingMails(normalizedIncoming.mailKey, normalizedIncoming.entryId)
+        val effectiveEntryId = normalizedIncoming.entryId
+            ?: matches.firstNotNullOfOrNull { it.entryId?.trim()?.takeIf(String::isNotEmpty) }
+        val bestExisting = matches.maxWithOrNull(
+            compareBy<MailMessageEntity> { it.updatedSeq }
+                .thenBy { effectiveEntryId == null || it.mailKey != effectiveEntryId }
+                .thenBy { it.seq },
+        )
+        val canonicalKey = chooseCanonicalMailKey(normalizedIncoming, effectiveEntryId, matches)
+        val baseWinner = when {
+            bestExisting == null -> normalizedIncoming
+            normalizedIncoming.updatedSeq < bestExisting.updatedSeq -> bestExisting
+            bestExisting.deleted && !normalizedIncoming.deleted && normalizedIncoming.updatedSeq <= bestExisting.updatedSeq ->
+                bestExisting
+            else -> {
+                val eventAnchor = matches.firstOrNull { !it.eventId.startsWith("snapshot:") } ?: bestExisting
+                if (normalizedIncoming.eventId.startsWith("snapshot:") && !eventAnchor.eventId.startsWith("snapshot:")) {
+                    normalizedIncoming.copy(
+                        eventId = eventAnchor.eventId,
+                        dedupeKey = eventAnchor.dedupeKey,
+                        seq = eventAnchor.seq,
+                    )
+                } else {
+                    normalizedIncoming
+                }
+            }
+        }.copy(
+            mailKey = canonicalKey,
+            entryId = normalizedIncoming.entryId ?: effectiveEntryId,
+        )
+
+        val allKeys = (matches.map { it.mailKey } + canonicalKey).distinct()
+        val pendingEntries = pendingMarkReads.getByMailKeys(allKeys)
+        val hasPendingRead = pendingEntries.any { it.read }
+        if (hasPendingRead && pendingEntries.none { it.mailKey == canonicalKey }) {
+            pendingMarkReads.upsert(pendingEntries.first().copy(mailKey = canonicalKey))
+        }
+        pendingEntries
+            .filter { it.mailKey != canonicalKey }
+            .forEach { pendingMarkReads.remove(it.mailKey) }
+
+        matches
+            .filter { it.mailKey != canonicalKey }
+            .forEach { superseded ->
+                notificationOutbox.reassignMailKey(superseded.mailKey, canonicalKey)
+                mailMessages.deleteByMailKey(superseded.mailKey)
+            }
+
+        val finalEntity = if (hasPendingRead) {
+            baseWinner.copy(unread = false, isNew = false)
+        } else {
+            baseWinner
+        }
+        mailMessages.upsert(finalEntity)
+        return canonicalKey
     }
 
     private suspend fun markMailDeleted(mailKey: String, event: RelayEvent, entryId: String?) {
-        val current = mailMessages.getByMailKey(mailKey)
+        val normalizedKey = mailKey.trim()
+        val normalizedEntryId = entryId?.trim()?.takeIf { it.isNotEmpty() }
+        val matches = findMatchingMails(normalizedKey, normalizedEntryId)
+        val effectiveEntryId = normalizedEntryId
+            ?: matches.firstNotNullOfOrNull { it.entryId?.trim()?.takeIf(String::isNotEmpty) }
+        val current = matches.maxWithOrNull(
+            compareBy<MailMessageEntity> { it.updatedSeq }
+                .thenBy { effectiveEntryId == null || it.mailKey != effectiveEntryId }
+                .thenBy { it.seq },
+        )
         if (current != null) {
             if (event.seq < current.updatedSeq) return
+            val canonicalKey = chooseCanonicalMailKey(
+                incoming = current.copy(mailKey = normalizedKey, entryId = effectiveEntryId, updatedSeq = event.seq),
+                effectiveEntryId = effectiveEntryId,
+                matches = matches,
+            )
+            matches
+                .filter { it.mailKey != canonicalKey }
+                .forEach { superseded ->
+                    notificationOutbox.reassignMailKey(superseded.mailKey, canonicalKey)
+                    pendingMarkReads.getByMailKey(superseded.mailKey)?.let { pending ->
+                        if (pendingMarkReads.getByMailKey(canonicalKey) == null) {
+                            pendingMarkReads.upsert(pending.copy(mailKey = canonicalKey))
+                        }
+                        pendingMarkReads.remove(superseded.mailKey)
+                    }
+                    mailMessages.deleteByMailKey(superseded.mailKey)
+                }
             mailMessages.upsert(
                 current.copy(
+                    mailKey = canonicalKey,
+                    entryId = effectiveEntryId ?: current.entryId,
                     seq = maxOf(current.seq, event.seq),
                     updatedSeq = maxOf(current.updatedSeq, event.seq),
                     updatedAt = event.receivedAt,
@@ -329,11 +410,11 @@ class RoomLocalEventStore(
         }
         mailMessages.upsert(
             MailMessageEntity(
-                mailKey = mailKey,
+                mailKey = normalizedKey,
                 eventId = event.eventId,
                 dedupeKey = event.dedupeKey,
                 seq = event.seq,
-                entryId = entryId,
+                entryId = normalizedEntryId,
                 conversationId = null,
                 folderName = null,
                 senderName = null,
@@ -355,6 +436,48 @@ class RoomLocalEventStore(
         )
     }
 
+    private suspend fun findMatchingMails(mailKey: String, entryId: String?): List<MailMessageEntity> {
+        val candidateKeys = linkedSetOf(mailKey)
+        if (entryId != null) {
+            candidateKeys += entryId
+            candidateKeys += "entry:$entryId"
+        } else if (!mailKey.startsWith("entry:") && mailKey.isNotEmpty()) {
+            candidateKeys += "entry:$mailKey"
+        }
+        if (mailKey.startsWith("entry:")) {
+            mailKey.removePrefix("entry:").trim().takeIf { it.isNotEmpty() }?.let { candidateKeys += it }
+        }
+        val byKey = mailMessages.getByMailKeys(candidateKeys.toList())
+        val byEntry = if (entryId != null) mailMessages.getByEntryId(entryId) else emptyList()
+        val effectiveLookupEntry = entryId ?: mailKey.removePrefix("entry:").trim().takeIf { it.isNotEmpty() }
+        return (byKey + byEntry)
+            .distinctBy { it.mailKey }
+            .filter { candidate ->
+                if (candidate.mailKey == mailKey) return@filter true
+                val candidateEntry = candidate.entryId?.trim()?.takeIf { it.isNotEmpty() }
+                effectiveLookupEntry == null || candidateEntry == null || candidateEntry == effectiveLookupEntry
+            }
+    }
+
+    private fun chooseCanonicalMailKey(
+        incoming: MailMessageEntity,
+        effectiveEntryId: String?,
+        matches: List<MailMessageEntity>,
+    ): String {
+        val candidates = (matches.map { it.mailKey to it.updatedSeq } + (incoming.mailKey to incoming.updatedSeq))
+        return candidates.maxWith(
+            compareBy<Pair<String, Long>> { (key, _) ->
+                effectiveEntryId == null || key != effectiveEntryId
+            }.thenBy { (key, _) ->
+                effectiveEntryId != null && key == "entry:$effectiveEntryId"
+            }.thenBy { (_, seq) ->
+                seq
+            }.thenBy { (key, _) ->
+                key == incoming.mailKey
+            },
+        ).first
+    }
+
     private fun latestTimestamp(current: String?, candidate: String): String =
         if (current == null || candidate > current) candidate else current
 }
@@ -364,7 +487,7 @@ private fun RelayEventPayload.MailReceived.toEntity(event: RelayEvent, mailKey: 
     eventId = event.eventId,
     dedupeKey = event.dedupeKey,
     seq = event.seq,
-    entryId = entryId,
+    entryId = entryId.trim().ifBlank { null },
     conversationId = conversationId,
     folderName = folderName,
     senderName = senderName,
@@ -389,7 +512,7 @@ private fun RelayEventPayload.MailUpsert.toEntity(event: RelayEvent, mailKey: St
     eventId = event.eventId,
     dedupeKey = event.dedupeKey,
     seq = event.seq,
-    entryId = entryId.ifBlank { null },
+    entryId = entryId.trim().ifBlank { null },
     conversationId = conversationId.ifBlank { null },
     folderName = folderName.ifBlank { null },
     senderName = senderName.ifBlank { null },
@@ -414,7 +537,7 @@ private fun MailItem.toEntity(existing: MailMessageEntity?) = MailMessageEntity(
     eventId = existing?.eventId ?: "snapshot:$mailKey",
     dedupeKey = existing?.dedupeKey ?: "snapshot:$mailKey:$updatedSeq",
     seq = existing?.seq ?: updatedSeq,
-    entryId = entryId,
+    entryId = entryId?.trim()?.takeIf { it.isNotEmpty() },
     conversationId = conversationId,
     folderName = folderName,
     senderName = senderName,
