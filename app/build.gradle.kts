@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -20,8 +22,54 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    val keystorePropertiesFile = rootProject.file("keystore.properties")
+    val keystoreProperties = Properties().apply {
+        if (keystorePropertiesFile.isFile) {
+            keystorePropertiesFile.inputStream().use(::load)
+        }
+    }
+
+    fun signingValue(propKey: String, envKey: String): String? =
+        System.getenv(envKey)?.takeIf { it.isNotBlank() }
+            ?: keystoreProperties.getProperty(propKey)?.takeIf { it.isNotBlank() }
+
+    fun resolveStoreFile(rawPath: String): File {
+        val expanded = if (rawPath == "~" || rawPath.startsWith("~/") || rawPath.startsWith("~\\")) {
+            System.getProperty("user.home") + rawPath.substring(1)
+        } else {
+            rawPath
+        }
+        val candidate = File(expanded)
+        return if (candidate.isAbsolute) candidate else rootProject.file(expanded)
+    }
+
+    val releaseStorePath = signingValue("storeFile", "OUTLOOK_BRIDGE_STORE_FILE")
+    val releaseStorePassword = signingValue("storePassword", "OUTLOOK_BRIDGE_STORE_PASSWORD")
+    val releaseKeyAlias = signingValue("keyAlias", "OUTLOOK_BRIDGE_KEY_ALIAS")
+    val releaseKeyPassword = signingValue("keyPassword", "OUTLOOK_BRIDGE_KEY_PASSWORD")
+
+    val releaseStoreFile = releaseStorePath?.let(::resolveStoreFile)
+    val hasValidReleaseSigning =
+        releaseStoreFile != null &&
+            releaseStoreFile.isFile &&
+            releaseStorePassword != null &&
+            releaseKeyAlias != null &&
+            releaseKeyPassword != null
+
+    signingConfigs {
+        if (hasValidReleaseSigning) {
+            create("release") {
+                storeFile = releaseStoreFile
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
+            signingConfig = signingConfigs.findByName("release")
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -93,4 +141,19 @@ dependencies {
     testImplementation(libs.androidx.room.testing)
     testImplementation(libs.androidx.work.testing)
     testImplementation(libs.androidx.ui.test.junit4)
+}
+
+gradle.taskGraph.whenReady {
+    val needsReleaseSignature = allTasks.any { task ->
+        task.project == project &&
+            task.name in setOf("assembleRelease", "packageRelease", "bundleRelease", "signReleaseBundle")
+    }
+    if (needsReleaseSignature && android.signingConfigs.findByName("release") == null) {
+        throw GradleException(
+            "Missing valid release signing configuration. " +
+                "Copy keystore.properties.example to keystore.properties (or set OUTLOOK_BRIDGE_STORE_FILE, " +
+                "OUTLOOK_BRIDGE_STORE_PASSWORD, OUTLOOK_BRIDGE_KEY_ALIAS, OUTLOOK_BRIDGE_KEY_PASSWORD) " +
+                "and verify that the keystore file exists."
+        )
+    }
 }

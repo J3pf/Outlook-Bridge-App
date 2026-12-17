@@ -9,4 +9,5 @@ captures/
 .cxx/
 *.keystore
 *.jks
+keystore.properties
 .atl/
