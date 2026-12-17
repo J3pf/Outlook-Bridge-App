@@ -32,6 +32,9 @@
     <string name="home_diagnostics_detail">Relay health and activity</string>
 
     <string name="setup_title">Setup / Connection</string>
+    <string name="setup_subtitle">Connection, delivery, and device preferences.</string>
+    <string name="setup_language_section">Language</string>
+    <string name="setup_calendar_section">Target Calendar</string>
     <string name="setup_endpoint_card_title">Relay Endpoint &amp; Token</string>
     <string name="setup_relay_url_label">Relay Base URL (https://...)</string>
     <string name="setup_relay_url_placeholder">https://relay.example/</string>
@@ -65,6 +68,8 @@
     <string name="setup_refresh_calendars">Refresh Writable Calendars</string>
 
     <string name="inbox_title">Recent Mail Inbox</string>
+    <string name="inbox_subtitle">Saved messages and Relay availability.</string>
+    <string name="inbox_detail_heading">Message details</string>
     <string name="action_syncing">Syncing...</string>
     <string name="action_refresh">Refresh</string>
     <string name="inbox_offline_cache_notice">Offline / stale cache (%1$s). Showing Room-stored messages.</string>
@@ -91,6 +96,7 @@
     <string name="attachment_open_failed">No app is available to open this file.</string>
 
     <string name="meetings_title">Synced Meetings</string>
+    <string name="meetings_subtitle">Events saved in the target calendar.</string>
     <string name="meetings_target_calendar">Target calendar: %1$s</string>
     <string name="meetings_target_calendar_id">Calendar ID %1$d</string>
     <string name="meetings_no_target_calendar">No target calendar selected</string>
@@ -100,6 +106,11 @@
     <string name="meetings_pending_id">Pending</string>
 
     <string name="diag_title">Sync Diagnostics</string>
+    <string name="diag_subtitle">Live connection state and synchronization progress.</string>
+    <string name="diag_section_connection">Connection &amp; delivery</string>
+    <string name="diag_section_sequences">Event progress</string>
+    <string name="diag_section_activity">Recent activity</string>
+    <string name="diag_section_alerts">Alerts &amp; history</string>
     <string name="diag_connection_state">Connection State</string>
     <string name="diag_foreground_service">Foreground Service</string>
     <string name="diag_service_running">Running</string>

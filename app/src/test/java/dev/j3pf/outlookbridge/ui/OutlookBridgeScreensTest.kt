@@ -7,6 +7,7 @@ import androidx.compose.ui.test.isToggleable
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -576,6 +577,105 @@ class OutlookBridgeScreensTest {
     }
 
     @Test
+    fun `empty inbox renders redesigned empty state card`() {
+        renderRoot(MainUiState(selectedTab = AppTab.INBOX))
+
+        composeRule.onNodeWithTag("inbox-empty-state").assertIsDisplayed()
+        composeRule.onNodeWithText("Aún no hay correos guardados.").assertIsDisplayed()
+    }
+
+    @Test
+    fun `mail detail presents status sender and readable body sections`() {
+        val detail = mail("detail-deck", unread = false).copy(
+            senderName = "Morgan Lee",
+            senderEmailAddress = "morgan@example.com",
+            subject = "Quarterly plan",
+            body = "The complete message body is readable offline.",
+        )
+        renderRoot(MainUiState(selectedTab = AppTab.INBOX, selectedMail = detail))
+
+        composeRule.onNodeWithTag("mail-detail-status").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("mail-detail-body").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Leído").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("De: Morgan Lee <morgan@example.com>").assertIsDisplayed()
+        composeRule.onNodeWithText("The complete message body is readable offline.").assertIsDisplayed()
+    }
+
+    @Test
+    fun `meetings use structured cards with location and compact metadata`() {
+        val meeting = CalendarMapping(
+            calendarKey = "meeting-card-1",
+            androidEventId = 88L,
+            contentHash = "meeting-card-hash",
+            updatedSeq = 17L,
+            deleted = false,
+            subject = "Release planning",
+            startUtc = "2026-12-15T15:00:00Z",
+            endUtc = "2026-12-15T16:00:00Z",
+            location = "Room 4",
+        )
+        val state = MainUiState(
+            selectedTab = AppTab.MEETINGS,
+            syncedMeetings = listOf(meeting),
+            diagnostics = MainUiState().diagnostics.copy(selectedCalendarName = "Team Calendar"),
+        )
+        renderRoot(state)
+
+        composeRule.onNodeWithTag("meeting-card-meeting-card-1").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Calendario de destino: Team Calendar").assertIsDisplayed()
+        composeRule.onNodeWithText("Ubicación: Room 4").assertIsDisplayed()
+        composeRule.onNodeWithText("ID en Android: 88 • Seq actualizado: 17").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun `diagnostics organize live status sequences and semantic alerts`() {
+        val state = MainUiState(
+            selectedTab = AppTab.DIAGNOSTICS,
+            diagnostics = MainUiState().diagnostics.copy(
+                connectionState = ConnectionState.CONNECTED,
+                helloLastSeq = 99L,
+                localLastSeq = 85L,
+                lastAckSeq = 84L,
+                consecutiveFailures = 3,
+                historyGapDetected = true,
+                historyGapDetail = "Retained history starts at 50",
+                lastError = "Calendar permission denied",
+            ),
+        )
+        renderRoot(state)
+
+        composeRule.onAllNodesWithText("Conectado").get(0).assertIsDisplayed()
+        composeRule.onNodeWithTag("diagnostics-section-sequences").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("diagnostics-history-gap-alert").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("diagnostics-last-error-alert").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("99").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Fallos seguidos de conexión").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun `setup sections keep relay local-time switch first and wired`() {
+        var localTimeToggle: Boolean? = null
+        renderRoot(
+            MainUiState(selectedTab = AppTab.SETUP),
+            onToggleTreatRelayZAsLocalTime = { localTimeToggle = it },
+        )
+
+        composeRule.onNodeWithTag("setup-section-language").assertIsDisplayed()
+        composeRule.onNodeWithText("Ajustar horas …Z del Relay a hora local").performScrollTo().assertIsDisplayed()
+        composeRule.onAllNodes(isToggleable()).get(0).assertIsOn().performClick()
+        assertEquals(false, localTimeToggle)
+        composeRule.onNodeWithTag("setup-section-calendar").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun `empty meetings renders redesigned empty state card`() {
+        renderRoot(MainUiState(selectedTab = AppTab.MEETINGS))
+
+        composeRule.onNodeWithTag("meetings-empty-state").assertIsDisplayed()
+        composeRule.onNodeWithText("No hay reuniones sincronizadas guardadas localmente.").assertIsDisplayed()
+    }
+
+    @Test
     fun `relay URL placeholder illustrates reverse proxy subpath`() {
         renderRoot(MainUiState(selectedTab = AppTab.SETUP))
         composeRule.onNodeWithText("Ejemplo: https://drift.tailb029d8.ts.net/outlook").performScrollTo().assertIsDisplayed()
@@ -617,6 +717,22 @@ class OutlookBridgeScreensTest {
         composeRule.onNodeWithText("Test Reachability (/v1/healthz)").performScrollTo().assertIsDisplayed()
     }
 
+    @Test
+    fun `nav bar exposes setup and diagnostics as secondary destinations`() {
+        var selected: AppTab? = null
+        renderRoot(MainUiState(), onSelectTab = { selected = it })
+        composeRule.onAllNodesWithText("Diagnóstico").onLast().performClick()
+        assertEquals(AppTab.DIAGNOSTICS, selected)
+        composeRule.onAllNodesWithText("Configuración").onLast().performClick()
+        assertEquals(AppTab.SETUP, selected)
+    }
+
+    @Test
+    fun `tab order places home first and setup last`() {
+        assertEquals(AppTab.HOME, AppTab.entries.first())
+        assertEquals(AppTab.SETUP, AppTab.entries.last())
+    }
+
     private fun mail(key: String, unread: Boolean, isNew: Boolean = false) = MailMessage(
         eventId = key,
         dedupeKey = key,
@@ -641,6 +757,7 @@ class OutlookBridgeScreensTest {
         onAttachmentClick: (String, MailAttachment) -> Unit = { _, _ -> },
         onSelectTab: (AppTab) -> Unit = {},
         onOpenMail: (String) -> Unit = {},
+        onToggleTreatRelayZAsLocalTime: (Boolean) -> Unit = {},
     ) {
         composeRule.setContent {
             OutlookBridgeTheme {
@@ -656,7 +773,6 @@ class OutlookBridgeScreensTest {
                     onToggleMailNotifications = {},
                     onToggleCalendarSync = {},
                     onToggleHideLockScreenPreview = {},
-                    onToggleTreatRelayZAsLocalTime = {},
                     onRefreshCalendars = {},
                     onSelectCalendar = {},
                     onRequestNotificationPermission = {},
@@ -665,6 +781,7 @@ class OutlookBridgeScreensTest {
                     onCloseMailDetail = {},
                     onRefreshNow = {},
                     onAttachmentClick = onAttachmentClick,
+                    onToggleTreatRelayZAsLocalTime = onToggleTreatRelayZAsLocalTime,
                 )
             }
         }

@@ -14,10 +14,12 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
@@ -27,6 +29,7 @@ import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -35,6 +38,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
@@ -55,12 +59,23 @@ fun BridgeCard(
     onClick: (() -> Unit)? = null,
     content: @Composable () -> Unit,
 ) {
+    BridgeSurfaceCard(modifier = modifier, onClick = onClick, content = content)
+}
+
+@Composable
+fun BridgeSurfaceCard(
+    modifier: Modifier = Modifier,
+    onClick: (() -> Unit)? = null,
+    containerColor: Color = MaterialTheme.colorScheme.elevatedDeck,
+    borderColor: Color = MaterialTheme.colorScheme.hairline,
+    content: @Composable () -> Unit,
+) {
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
     val scale by animateFloatAsState(
         targetValue = if (onClick != null && isPressed) BridgeTokens.cardPressScale else 1f,
         animationSpec = spring(),
-        label = "bridge-card-press-scale",
+        label = "bridge-surface-card-press-scale",
     )
     val interactionModifier = if (onClick == null) {
         Modifier
@@ -68,7 +83,7 @@ fun BridgeCard(
         Modifier.clickable(
             interactionSource = interactionSource,
             indication = null,
-            onClick = { onClick.invoke() },
+            onClick = onClick,
         )
     }
     Surface(
@@ -79,11 +94,34 @@ fun BridgeCard(
             }
             .then(interactionModifier),
         shape = RoundedCornerShape(BridgeTokens.cardRadius),
-        color = MaterialTheme.colorScheme.elevatedDeck,
-        border = BorderStroke(BridgeTokens.hairlineWidth, MaterialTheme.colorScheme.hairline),
+        color = containerColor,
+        border = BorderStroke(BridgeTokens.hairlineWidth, borderColor),
         shadowElevation = 0.dp,
     ) {
         content()
+    }
+}
+
+@Composable
+fun BridgeSectionContainer(
+    title: String,
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    BridgeCard(modifier = modifier) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            HorizontalDivider(
+                thickness = BridgeTokens.hairlineWidth,
+                color = MaterialTheme.colorScheme.hairline,
+            )
+            content()
+        }
     }
 }
 
@@ -168,8 +206,13 @@ fun BridgeAppHeader(
     onRefreshNow: () -> Unit,
     connectionState: ConnectionState,
     modifier: Modifier = Modifier,
+    showRefreshAction: Boolean = true,
+    compact: Boolean = false,
 ) {
-    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 12.dp),
+    ) {
         Row(
             modifier = Modifier,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -178,21 +221,23 @@ fun BridgeAppHeader(
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(
                     greeting,
-                    style = MaterialTheme.typography.headlineSmall,
+                    style = if (compact) MaterialTheme.typography.titleLarge else MaterialTheme.typography.headlineSmall,
                     color = MaterialTheme.colorScheme.onSurface,
                 )
                 Text(
                     subtitle,
-                    style = MaterialTheme.typography.bodyMedium,
+                    style = if (compact) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            BridgePillButton(
-                text = appStr(if (isRefreshing) R.string.action_syncing else R.string.action_refresh),
-                onClick = onRefreshNow,
-                enabled = !isRefreshing,
-                icon = if (isRefreshing) null else Icons.Default.Refresh,
-            )
+            if (showRefreshAction) {
+                BridgePillButton(
+                    text = appStr(if (isRefreshing) R.string.action_syncing else R.string.action_refresh),
+                    onClick = onRefreshNow,
+                    enabled = !isRefreshing,
+                    icon = if (isRefreshing) null else Icons.Default.Refresh,
+                )
+            }
         }
         BridgeStatusChip(connectionState)
     }
