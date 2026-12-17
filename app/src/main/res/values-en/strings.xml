@@ -1,10 +1,35 @@
 <resources>
     <string name="app_name">Outlook Bridge</string>
 
+    <string name="tab_home">Home</string>
     <string name="tab_setup">Setup</string>
     <string name="tab_inbox">Inbox</string>
     <string name="tab_meetings">Meetings</string>
     <string name="tab_diagnostics">Diagnostics</string>
+
+    <string name="home_greeting">Hello, everything in its place</string>
+    <string name="home_subtitle">Mail and meetings, together in one view.</string>
+    <string name="home_unconfigured_title">Outlook Relay is not connected yet</string>
+    <string name="home_unconfigured_body">Set your relay URL and token to start syncing. Your saved data stays available offline.</string>
+    <string name="home_unconfigured_cta">Configure connection</string>
+    <string name="home_control_title">Relay &amp; Sync</string>
+    <string name="home_control_subtitle">Connection and recent activity</string>
+    <string name="home_metric_unread">Unread / new</string>
+    <string name="home_metric_meetings">Meetings</string>
+    <string name="home_metric_last_sync">Last sync</string>
+    <string name="home_last_sync_never">Not synced yet</string>
+    <string name="home_recent_mail">Recent mail</string>
+    <string name="home_mail_summary">%1$d messages · %2$d unread</string>
+    <string name="home_view_all_mail">View all</string>
+    <string name="home_mail_empty">No saved mail yet. New messages will appear here.</string>
+    <string name="home_upcoming_meetings">Upcoming meetings</string>
+    <string name="home_meeting_summary">%1$d synced meetings</string>
+    <string name="home_view_all_meetings">View all</string>
+    <string name="home_target_calendar">Target · %1$s</string>
+    <string name="home_meetings_empty">No synced meetings yet.</string>
+    <string name="home_quick_access">Quick access</string>
+    <string name="home_setup_detail">Connection and preferences</string>
+    <string name="home_diagnostics_detail">Relay health and activity</string>
 
     <string name="setup_title">Setup / Connection</string>
     <string name="setup_endpoint_card_title">Relay Endpoint &amp; Token</string>

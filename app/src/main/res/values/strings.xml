@@ -1,10 +1,35 @@
 <resources>
     <string name="app_name">Outlook Bridge</string>
 
+    <string name="tab_home">Inicio</string>
     <string name="tab_setup">Configuración</string>
     <string name="tab_inbox">Bandeja</string>
     <string name="tab_meetings">Reuniones</string>
     <string name="tab_diagnostics">Diagnóstico</string>
+
+    <string name="home_greeting">Hola, tienes todo a mano</string>
+    <string name="home_subtitle">Tu correo y tus reuniones, en un solo lugar.</string>
+    <string name="home_unconfigured_title">Outlook Relay aún no está conectado</string>
+    <string name="home_unconfigured_body">Configura la URL del relay y tu token para poner en marcha la sincronización. Tus datos guardados seguirán disponibles sin conexión.</string>
+    <string name="home_unconfigured_cta">Configurar conexión</string>
+    <string name="home_control_title">Relay y sincronización</string>
+    <string name="home_control_subtitle">Estado y actividad reciente</string>
+    <string name="home_metric_unread">Sin leer / nuevos</string>
+    <string name="home_metric_meetings">Reuniones</string>
+    <string name="home_metric_last_sync">Última sincronización</string>
+    <string name="home_last_sync_never">Aún sin sincronizar</string>
+    <string name="home_recent_mail">Correos recientes</string>
+    <string name="home_mail_summary">%1$d mensajes · %2$d sin leer</string>
+    <string name="home_view_all_mail">Ver todos</string>
+    <string name="home_mail_empty">Todavía no hay correos guardados. Cuando lleguen, aparecerán aquí.</string>
+    <string name="home_upcoming_meetings">Próximas reuniones</string>
+    <string name="home_meeting_summary">%1$d reuniones sincronizadas</string>
+    <string name="home_view_all_meetings">Ver todas</string>
+    <string name="home_target_calendar">Destino · %1$s</string>
+    <string name="home_meetings_empty">Todavía no hay reuniones sincronizadas.</string>
+    <string name="home_quick_access">Accesos rápidos</string>
+    <string name="home_setup_detail">Conexión y preferencias</string>
+    <string name="home_diagnostics_detail">Estado técnico del relay</string>
 
     <string name="setup_title">Configuración y conexión</string>
     <string name="setup_endpoint_card_title">Endpoint del Relay y token</string>

@@ -127,6 +127,62 @@ class OutlookBridgeScreensTest {
     }
 
     @Test
+    fun `unconfigured home offers connection setup action`() {
+        var selectedTab: AppTab? = null
+        renderRoot(
+            state = MainUiState(),
+            onSelectTab = { selectedTab = it },
+        )
+
+        composeRule.onNodeWithText("Outlook Relay aún no está conectado").assertIsDisplayed()
+        composeRule.onNodeWithText("Configurar conexión").performScrollTo().performClick()
+        assertEquals(AppTab.SETUP, selectedTab)
+    }
+
+    @Test
+    fun `configured home shows relay mail and meetings with direct actions`() {
+        var openedMail: String? = null
+        var selectedTab: AppTab? = null
+        val homeTab = AppTab.entries.firstOrNull { it.name == "HOME" } ?: AppTab.SETUP
+        val mail = mail("home-mail", unread = true, isNew = true).copy(
+            senderName = "Alex Morgan",
+            subject = "Preparar agenda",
+        )
+        val meeting = CalendarMapping(
+            calendarKey = "home-meeting",
+            androidEventId = 71L,
+            contentHash = "home-hash",
+            updatedSeq = 8L,
+            deleted = false,
+            subject = "Revisión de diseño",
+            startUtc = "2026-12-15T15:00:00Z",
+            endUtc = "2026-12-15T16:00:00Z",
+            location = "Sala Norte",
+        )
+        renderRoot(
+            state = MainUiState(
+                selectedTab = homeTab,
+                relayUrlInput = "https://relay.example.com",
+                hasSavedToken = true,
+                recentMail = listOf(mail),
+                syncedMeetings = listOf(meeting),
+                diagnostics = MainUiState().diagnostics.copy(
+                    connectionState = ConnectionState.CONNECTED,
+                    selectedCalendarName = "Outlook Bridge",
+                ),
+            ),
+            onSelectTab = { selectedTab = it },
+            onOpenMail = { openedMail = it },
+        )
+
+        composeRule.onAllNodesWithText("Conectado").get(0).assertIsDisplayed()
+        composeRule.onNodeWithText("Preparar agenda").performScrollTo().performClick()
+        assertEquals(mail.mailKey, openedMail)
+        composeRule.onNodeWithText("Revisión de diseño").performScrollTo().performClick()
+        assertEquals(AppTab.MEETINGS, selectedTab)
+    }
+
+    @Test
     fun `diagnostics screen renders sequence numbers and gap indicator`() {
         val state = MainUiState(
             selectedTab = AppTab.DIAGNOSTICS,
@@ -583,12 +639,14 @@ class OutlookBridgeScreensTest {
     private fun renderRoot(
         state: MainUiState,
         onAttachmentClick: (String, MailAttachment) -> Unit = { _, _ -> },
+        onSelectTab: (AppTab) -> Unit = {},
+        onOpenMail: (String) -> Unit = {},
     ) {
         composeRule.setContent {
             OutlookBridgeTheme {
                 OutlookBridgeRootContent(
                     state = state,
-                    onSelectTab = {},
+                    onSelectTab = onSelectTab,
                     onRelayUrlChanged = {},
                     onTokenInputChanged = {},
                     onSaveConnectionConfig = {},
@@ -603,7 +661,7 @@ class OutlookBridgeScreensTest {
                     onSelectCalendar = {},
                     onRequestNotificationPermission = {},
                     onRequestCalendarPermissions = {},
-                    onOpenMail = {},
+                    onOpenMail = onOpenMail,
                     onCloseMailDetail = {},
                     onRefreshNow = {},
                     onAttachmentClick = onAttachmentClick,

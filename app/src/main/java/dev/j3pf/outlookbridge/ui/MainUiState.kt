@@ -12,10 +12,11 @@ import dev.j3pf.outlookbridge.domain.model.SyncDiagnostics
 import dev.j3pf.outlookbridge.i18n.AppLocale
 
 enum class AppTab(@StringRes val labelRes: Int) {
-    SETUP(R.string.tab_setup),
+    HOME(R.string.tab_home),
     INBOX(R.string.tab_inbox),
     MEETINGS(R.string.tab_meetings),
     DIAGNOSTICS(R.string.tab_diagnostics),
+    SETUP(R.string.tab_setup),
 }
 
 @StringRes
@@ -36,7 +37,7 @@ interface ServiceController {
 data class AttachmentUiKey(val mailKey: String, val attachmentId: String)
 
 data class MainUiState(
-    val selectedTab: AppTab = AppTab.SETUP,
+    val selectedTab: AppTab = AppTab.HOME,
     val preferredLanguage: String = AppLocale.SPANISH,
     val relayUrlInput: String = "",
     val tokenInput: String = "",

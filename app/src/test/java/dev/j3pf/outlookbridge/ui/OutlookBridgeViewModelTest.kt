@@ -166,6 +166,14 @@ class OutlookBridgeViewModelTest {
     }
 
     @Test
+    fun `main ui state and view model open on home by default`() = runTest {
+        assertEquals("HOME", MainUiState().selectedTab.name)
+
+        advanceUntilIdle()
+        assertEquals("HOME", viewModel.uiState.value.selectedTab.name)
+    }
+
+    @Test
     fun `healthz reachability check does not claim token validity`() = runTest {
         apiClient.healthResult = RelayCallResult.Success(HealthStatus(true, "outlook-relay", "0.1.0", 5, 42, 1))
         apiClient.eventsResult = RelayCallResult.Failure(RelayError.Unauthorized("unauthorized"))
