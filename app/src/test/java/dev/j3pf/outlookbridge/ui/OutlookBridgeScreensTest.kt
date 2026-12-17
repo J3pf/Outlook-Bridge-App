@@ -1,6 +1,17 @@
 package dev.j3pf.outlookbridge.ui
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.isToggleable
@@ -24,6 +35,7 @@ import dev.j3pf.outlookbridge.ui.MainUiState
 import dev.j3pf.outlookbridge.ui.screens.formatRelayTimestamp
 import dev.j3pf.outlookbridge.ui.theme.OutlookBridgeTheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -731,6 +743,80 @@ class OutlookBridgeScreensTest {
     fun `tab order places home first and setup last`() {
         assertEquals(AppTab.HOME, AppTab.entries.first())
         assertEquals(AppTab.SETUP, AppTab.entries.last())
+    }
+
+    @Test
+    fun `meeting time range and diagnostic timestamps wrap without visual clipping on narrow screens`() {
+        val meeting = CalendarMapping(
+            calendarKey = "cal-wrap",
+            androidEventId = 12L,
+            contentHash = "hash-wrap",
+            updatedSeq = 3L,
+            deleted = false,
+            subject = "Narrow screen sync",
+            startUtc = "2026-12-15T15:00:00Z",
+            endUtc = "2026-12-15T16:30:00Z",
+        )
+        val expectedRange = "${formatRelayTimestamp(meeting.startUtc, true, "es")} → ${formatRelayTimestamp(meeting.endUtc, true, "es")}"
+        val fullTimestamp = "2026-12-15T12:34:56.789123-05:00"
+        val currentTab = mutableStateOf(AppTab.MEETINGS)
+        val state = MainUiState(
+            syncedMeetings = listOf(meeting),
+            diagnostics = MainUiState().diagnostics.copy(lastHeartbeatAt = fullTimestamp),
+        )
+        composeRule.setContent {
+            CompositionLocalProvider(LocalDensity provides Density(density = 1f, fontScale = 1.3f)) {
+                Box(modifier = Modifier.width(320.dp)) {
+                    OutlookBridgeTheme {
+                        OutlookBridgeRootContent(
+                            state = state.copy(selectedTab = currentTab.value),
+                            onSelectTab = {},
+                            onRelayUrlChanged = {},
+                            onTokenInputChanged = {},
+                            onSaveConnectionConfig = {},
+                            onTestReachability = {},
+                            onValidateToken = {},
+                            onToggleBackgroundService = {},
+                            onToggleMailNotifications = {},
+                            onToggleCalendarSync = {},
+                            onToggleHideLockScreenPreview = {},
+                            onToggleTreatRelayZAsLocalTime = {},
+                            onRefreshCalendars = {},
+                            onSelectCalendar = {},
+                            onRequestNotificationPermission = {},
+                            onRequestCalendarPermissions = {},
+                            onOpenMail = {},
+                            onCloseMailDetail = {},
+                            onRefreshNow = {},
+                        )
+                    }
+                }
+            }
+        }
+
+        val rangeNode = composeRule.onNodeWithText(expectedRange).performScrollTo().fetchSemanticsNode()
+        val rangeLayouts = mutableListOf<TextLayoutResult>()
+        rangeNode.config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action?.invoke(rangeLayouts)
+        val rangeLayout = rangeLayouts.single()
+        assertEquals(Int.MAX_VALUE, rangeLayout.layoutInput.maxLines)
+        assertFalse(rangeLayout.layoutInput.overflow == TextOverflow.Ellipsis)
+        assertFalse(rangeLayout.didOverflowHeight)
+        assertFalse((0 until rangeLayout.lineCount).any { rangeLayout.isLineEllipsized(it) })
+
+        currentTab.value = AppTab.DIAGNOSTICS
+        composeRule.waitForIdle()
+        val tsNode = composeRule.onNodeWithText(fullTimestamp).performScrollTo().fetchSemanticsNode()
+        val tsLayouts = mutableListOf<TextLayoutResult>()
+        tsNode.config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action?.invoke(tsLayouts)
+        val tsLayout = tsLayouts.single()
+        assertEquals(Int.MAX_VALUE, tsLayout.layoutInput.maxLines)
+        assertFalse(tsLayout.layoutInput.overflow == TextOverflow.Ellipsis)
+        assertFalse(tsLayout.didOverflowHeight)
+        assertFalse((0 until tsLayout.lineCount).any { tsLayout.isLineEllipsized(it) })
+        assertFalse(
+            "Diagnostic timestamp should get full card width rather than 38% column",
+            tsLayout.layoutInput.constraints.maxWidth < 200,
+        )
     }
 
     private fun mail(key: String, unread: Boolean, isNew: Boolean = false) = MailMessage(

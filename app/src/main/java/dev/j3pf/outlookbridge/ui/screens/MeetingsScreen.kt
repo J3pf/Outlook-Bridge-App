@@ -140,8 +140,6 @@ fun MeetingsScreen(
                                         fontFeatureSettings = "tnum",
                                     ),
                                     color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                             meeting.location?.takeIf { it.isNotBlank() }?.let { location ->

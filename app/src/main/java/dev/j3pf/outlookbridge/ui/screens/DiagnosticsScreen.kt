@@ -145,32 +145,47 @@ private fun DiagnosticDivider() {
 
 @Composable
 private fun DiagnosticRow(label: String, value: String, technical: Boolean = false) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            label,
-            modifier = Modifier.weight(0.62f),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Text(
-            value,
-            modifier = Modifier.weight(0.38f),
-            style = MaterialTheme.typography.bodySmall.copy(
-                fontWeight = if (technical) FontWeight.SemiBold else FontWeight.Medium,
-                fontFamily = if (technical) FontFamily.Monospace else FontFamily.Default,
-                fontFeatureSettings = if (technical) "tnum" else "normal",
-            ),
-            color = MaterialTheme.colorScheme.onSurface,
-            textAlign = TextAlign.End,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-        )
+    val valueStyle = MaterialTheme.typography.bodySmall.copy(
+        fontWeight = if (technical) FontWeight.SemiBold else FontWeight.Medium,
+        fontFamily = if (technical) FontFamily.Monospace else FontFamily.Default,
+        fontFeatureSettings = if (technical) "tnum" else "normal",
+    )
+    if (value.length > 16) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Text(
+                label,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                value,
+                style = valueStyle,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+        }
+    } else {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                label,
+                modifier = Modifier.weight(0.55f),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                value,
+                modifier = Modifier.weight(0.45f),
+                style = valueStyle,
+                color = MaterialTheme.colorScheme.onSurface,
+                textAlign = TextAlign.End,
+            )
+        }
     }
 }
 
